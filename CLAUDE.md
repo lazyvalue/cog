@@ -16,8 +16,10 @@ designing. In brief: a **Graph** is a directed acyclic set of related **Nodes**
 (units of work) joined by directional **Edges**; a node is *reachable* when every
 node pointing to it is closed; each graph has a single terminal node.
 
-Provisional types live in `crates/cog-core`. They are **not yet spec-governed** —
-run `/spec` before building storage or the CLI surface on them.
+The graph substrate is specified in
+[docs/specs/spec-graph.md](docs/specs/spec-graph.md) (DRAFT). The provisional
+types in `crates/cog-core` predate it and must be reconciled with it before
+building storage or the CLI on them.
 
 ## Stack
 

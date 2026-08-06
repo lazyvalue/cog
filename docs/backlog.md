@@ -14,3 +14,7 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
   stdin/file input. Depends on domain model spec.
 - **Server** — `DEFERRED` — transport and lifecycle. Deferred until CLI and core
   are proven.
+- **Node removal may become disallowed** — `DEFERRED` — long term we may forbid
+  removing a node and instead only add / edit / remove edges. For now removal is
+  allowed, and blocked while a node is claimed. Revisit when the mutation surface
+  is specced.

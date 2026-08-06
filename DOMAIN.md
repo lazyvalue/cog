@@ -7,7 +7,7 @@ execution deviates from the plan.
 
 **Graph**:
 A directed acyclic set of related nodes — one body of work, with a single
-terminal node. Mutable.
+omega node. Mutable.
 _Avoid_: workflow, plan, DAG, epic
 
 **Node**:
@@ -19,10 +19,52 @@ _Avoid_: task, step, item, issue, ticket
 A directional dependency from one node to another. Untyped.
 _Avoid_: link, arrow, relation, connection
 
-**Terminal node**:
-The single node through which a graph completes.
-_Avoid_: sink, end node, final node
+**Omega node**:
+The single sink node a graph completes by closing. Constructed automatically
+with the graph; may carry operator-specified content. Has no outgoing edges.
+_Avoid_: terminal node, sink, end node, final node
+
+**Status type**:
+One of three classes a node's status belongs to — open, claimed, or closed.
+Readiness and completion are defined on the type, not the specific status.
+_Avoid_: state, phase, stage
+
+**Status**:
+The named lifecycle value a node holds; it inhabits one status type. For example,
+done and failed are closed statuses.
+_Avoid_: state, resolution
 
 **Reachable**:
-The state of a node when every node pointing to it is closed.
-_Avoid_: ready, unblocked, available
+The state of a node when every node pointing to it is closed. A necessary but not
+sufficient condition for readiness.
+_Avoid_: unblocked, available
+
+**Ready**:
+The state of a node that can be claimed now — reachable, open, and not an island.
+The set of ready nodes is the parallelizable frontier.
+_Avoid_: runnable, actionable, eligible
+
+**Island**:
+A node with no directed path to the omega node. Permitted to exist, but never
+ready and so never executed, until an edge connects it.
+_Avoid_: orphan, dead, dangling, disconnected
+
+**Ready Set Zero**:
+The derived graph status when the omega node is open and no node is ready —
+every workable node is currently claimed.
+_Avoid_: saturated, blocked, stuck, deadlocked
+
+**Complete**:
+The derived graph status when the omega node is closed. A graph-level term,
+distinct from a node being closed.
+_Avoid_: closed, done, finished
+
+**Sealed**:
+An operator-set lock that rejects all mutation of a graph. Reversible by the
+operator and orthogonal to the derived status.
+_Avoid_: frozen, locked, archived
+
+**Prototype**:
+A parameterized, repeatable definition that instantiates into a graph. Deferred
+to a later spec.
+_Avoid_: template, formula, blueprint
