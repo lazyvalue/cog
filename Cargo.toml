@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cog-core",
+    "crates/cog-cli",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+license = "Proprietary"
+rust-version = "1.90"
+
+[workspace.dependencies]
+cog-core = { path = "crates/cog-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
