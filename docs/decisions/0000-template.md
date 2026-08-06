@@ -1,27 +1,35 @@
-# ADR-NNNN: <title>
+# ADR Format
 
-**Status:** Proposed | Accepted | Superseded by ADR-XXXX
-**Date:** YYYY-MM-DD
-**Related:** spec-<topic>.md, ADR-XXXX
+ADRs live in `docs/decisions/` with sequential numbering: `0001-slug.md`,
+`0002-slug.md`, and so on. Scan the directory for the highest number and
+increment.
 
-## Context
+## Template
 
-What forced a decision. The constraints, the problem, what was true at the time.
+```md
+# {Short title of the decision}
 
-## Decision
+{1–3 sentences: the context, what we decided, and why.}
+```
 
-What we chose, stated plainly.
+That is it. An ADR can be a single paragraph. The value is recording *that* a
+decision was made and *why* — not filling out sections.
 
-## Rationale
+## Optional sections
 
-Why this over the alternatives. The reasoning that should survive so the choice
-isn't relitigated.
+Include these only when they add genuine value. Most ADRs will not need them.
 
-## Alternatives rejected
+- **Status** frontmatter (`proposed | accepted | deprecated | superseded by ADR-NNNN`) — when a decision is revisited.
+- **Considered Options** — when the rejected alternatives are worth remembering.
+- **Consequences** — when non-obvious downstream effects need calling out.
 
-- **<option>** — why not.
+## When to write one
 
-## Consequences
+All three must hold (see the `spec` skill):
 
-What this makes easy, what it makes hard, what follow-up it implies. Note any
-new invariant or backlog item it creates.
+1. **Hard to reverse** — changing your mind later costs real work.
+2. **Surprising without context** — a future reader will wonder "why this way?"
+3. **A real trade-off** — genuine alternatives existed and you picked one for reasons.
+
+ADRs are append-only: do not rewrite an accepted one; supersede it with a new ADR
+and set the old one's Status to "superseded by ADR-NNNN".

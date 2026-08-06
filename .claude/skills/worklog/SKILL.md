@@ -17,7 +17,8 @@ without re-deriving state from git. Worklog = the *past* (what happened);
      re-verify "it's green" claims if unsure.
    - What is verified versus only assumed. Be honest — this is the highest-value
      field.
-   - Decisions made this session that deserve an ADR (offer to run `/decision`).
+   - Decisions made this session that deserve an ADR — record them in
+     `docs/decisions/` (light format, `docs/decisions/0000-template.md`).
 2. **Write the entry** to `docs/worklog/YYYY-MM-DD-<slug>.md` using
    `docs/worklog/template.md`. Slug = a few words on the session's theme.
    Convert relative dates to absolute.
