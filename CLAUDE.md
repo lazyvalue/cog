@@ -35,6 +35,8 @@ building storage or the CLI on them.
 - `/spec` — a round-based interview that drives every open decision to a settled
   answer, sharpens `DOMAIN.md` and records ADRs inline, and writes the spec under
   `docs/specs/`.
+- `/implement` — build an approved spec: the build/check/`/code-review` loop,
+  tests at the seams, spec status kept current, deviations noted.
 - `/worklog` — checkpoint a session under `docs/worklog/`; update `docs/backlog.md`.
 
 `DOMAIN.md` is the glossary; `docs/decisions/` holds ADRs (light format —
