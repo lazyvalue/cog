@@ -15,22 +15,18 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 - **Prototypes** — `spec-prototypes` ACTIVE, implemented (marker + clone across
   all crates). Built by dogfooding `/plan` → `/implement` over a cog task graph;
   clone verified end to end.
-- **Render** — `spec-render` ACTIVE, implemented (`cog graph render [--mermaid]`).
-  Built autonomously via `/plan` → `/implement`; verified live.
+- **Render** — `spec-render` ACTIVE, implemented (`cog graph render [--mermaid]`,
+  ascii is a dependency-tree drawing). Built autonomously via `/plan` →
+  `/implement`; verified live.
+- **Ergonomics** — `spec-ergonomics` ACTIVE: mandatory node **names** (shown in
+  render), **`claim-next`** dispatch primitive, **`--field`** extraction, one-call
+  **import**. The four dogfooding gaps, closed. Verified end to end.
 
 ## Open
 
-- **`node claim-next <graph>`** — `READY` — atomic "claim one ready node and
-  return it" dispatch primitive. Surfaced dogfooding: the orchestration loop is
-  `graph ready` + `node claim <id>` by hand, and races with concurrent workers.
-- **Human node labels** — `NEEDS-DECISION` — a first-class optional display label
-  on nodes (outside opaque content) so nodes can be referenced/read without an
-  external id map. Biggest felt friction in plan→implement.
-- **Porcelain output** — `READY` — an `--id-only` (or `-q`) mode on create/add so
-  ids can be captured in shell without parsing JSON.
-- **Bulk graph construction** — `DEFERRED` — submit a whole graph (nodes+edges) in
-  one request / import from JSON, so `/plan` is one call not N+M round-trips.
 - **Log filtering** — `DEFERRED` — `graph log --kind <k>` / per-node filters.
+- **Address nodes by name** — `DEFERRED` — `cog node claim <name> --graph <g>`;
+  needs graph-scoped name resolution (names are mandatory now but non-unique).
 - **id human-facing prefix** — `DEFERRED` — currently empty; decide a scheme.
 - **Multi-process concurrency test** — `DEFERRED` — current test uses threads +
   separate connections, not separate OS processes.

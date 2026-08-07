@@ -1,6 +1,6 @@
 # spec-ergonomics — node names, claim-next, field extraction, import
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-07
 
 Four ergonomics features surfaced by dogfooding the `/plan` → `/implement` loop:
@@ -87,3 +87,7 @@ import <inline|@file|->`.
 
 - 2026-08-07 — DRAFT — initial draft. Built autonomously by dogfooding
   `/plan` → `/implement`.
+- 2026-08-07 — ACTIVE — implemented across `cog-core` (Node.name, render labels),
+  `cog-store` (migration 0003, `claim_next`, `import_graph`), `cogd`, and `cog`.
+  Verified end to end: `--field`, one-call import, names in render, and a
+  `claim-next` dispatch loop draining a graph in dependency order.
