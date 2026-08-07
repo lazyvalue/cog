@@ -18,10 +18,17 @@ is cog's whole premise.
 Do not gate on spec status — a `DRAFT` spec is fine to implement when the user
 asks for it.
 
+## Define the boundary first
+
+Before implementing a module, define its interface / seam / contract — the shape
+other code depends on. Then write the tests that validate that boundary, **first,
+before any implementation behind it**. These boundary tests pin what the module
+must honor; they precede the build loop.
+
 ## The loop
 
-Build in small, focused units. For each unit, run the whole loop before moving to
-the next:
+With the boundary tests in place, build the implementation in small, focused
+units. For each unit, run the whole loop before moving to the next:
 
 1. **Build** — match the surrounding style and idiom. Model the domain in the type
    system so **illegal states are unrepresentable** — this is a core item, not a
@@ -34,9 +41,9 @@ Do not batch units past a red check or unaddressed review findings.
 
 ## Tests
 
-- Write tests for module **interfaces, seams, and contracts up front** — before
-  the implementation behind them.
-- Write **property tests and unit tests**, each where it fits: property tests for
+- **Boundary tests come first** (see above) — written before the implementation
+  behind the seam.
+- During the loop, add **property and unit tests as needed**: property tests for
   invariants and derivations, unit tests for specific cases.
 - Test the deterministic parts directly: id hashing; and, since derivation lives
   in SQL ([ADR-0004](../../../docs/decisions/0004-derivation-lives-in-sql.md)), the
