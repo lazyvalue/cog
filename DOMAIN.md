@@ -68,3 +68,8 @@ _Avoid_: frozen, locked, archived
 A parameterized, repeatable definition that instantiates into a graph. Deferred
 to a later spec.
 _Avoid_: template, formula, blueprint
+
+**Actor**:
+The identity attributed to a mutation — its creator and the author of its log
+entries. Sent implicitly from the client to the server.
+_Avoid_: user, author, principal
