@@ -545,3 +545,78 @@ fn import_graph_rejects_edge_to_unknown_node() {
     );
     assert!(matches!(r, Err(Error::Conflict(_))));
 }
+
+#[test]
+fn claim_sets_a_lease_that_transitions_clear() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+
+    // Fresh node has no lease.
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at, None);
+
+    // Claiming stamps a future lease.
+    s.claim(ACTOR, &a.id).unwrap();
+    let lease = s.get_node(&a.id).unwrap().unwrap().lease_expires_at;
+    assert!(lease.is_some(), "claim must set a lease");
+
+    // Releasing clears it.
+    s.release(ACTOR, &a.id).unwrap();
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at, None);
+
+    // Closing a claimed node also clears it.
+    s.claim(ACTOR, &a.id).unwrap();
+    assert!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at.is_some());
+    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at, None);
+}
+
+#[test]
+fn claim_next_returns_a_node_carrying_its_lease() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+
+    let claimed = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
+    assert_eq!(claimed.id, a.id);
+    assert!(claimed.lease_expires_at.is_some(), "claim_next must carry the lease");
+}
+
+#[test]
+fn heartbeat_errors_on_a_non_claimed_node() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+
+    // Open, never claimed.
+    assert!(matches!(s.heartbeat(ACTOR, &a.id), Err(Error::Conflict(_))));
+
+    // Claimed then closed is no longer claimable-for-heartbeat.
+    s.claim(ACTOR, &a.id).unwrap();
+    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    assert!(matches!(s.heartbeat(ACTOR, &a.id), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn heartbeat_extends_a_claimed_lease() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+    s.claim(ACTOR, &a.id).unwrap();
+    let first = s.get_node(&a.id).unwrap().unwrap().lease_expires_at.unwrap();
+
+    // A second heartbeat sets a lease no earlier than the claim's.
+    s.heartbeat(ACTOR, &a.id).unwrap();
+    let second = s.get_node(&a.id).unwrap().unwrap().lease_expires_at.unwrap();
+    assert!(second >= first, "heartbeat must not shorten the lease");
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().status, Status::Claimed);
+}
+
+#[test]
+fn checkpoint_runs_without_error() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+    s.checkpoint().unwrap();
+}

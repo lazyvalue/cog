@@ -15,6 +15,10 @@ use crate::alloc::{
 };
 use crate::{Error, Result, Store};
 
+/// Default claim lease: a claimed node not heartbeat within this window is
+/// eligible for reclaim (spec-ops). Per-claim TTL is a future extension.
+const LEASE_TTL_NS: i64 = 60_000_000_000; // 60s
+
 impl Store {
     /// Create a graph and its omega node. The omega node starts `open` with the
     /// given content (default `{}` when `None`).
@@ -433,8 +437,10 @@ impl Store {
     }
 
     /// Claim an `open` node. Fails if it is not currently open (compare-and-swap).
+    /// The claim carries a fresh lease `now + LEASE_TTL_NS` (spec-ops).
     pub fn claim(&mut self, actor: &str, node: &HashId) -> Result<()> {
-        self.transition(actor, node, "'open'", Status::Claimed)
+        let lease = now_ns() + LEASE_TTL_NS;
+        self.transition(actor, node, "'open'", Status::Claimed, Some(lease))
     }
 
     /// Atomically claim one **ready** node of `graph` and return it, the natural
@@ -444,8 +450,13 @@ impl Store {
     /// it is race-free under the single writer.
     pub fn claim_next(&mut self, actor: &str, graph: &HashId) -> Result<Option<Node>> {
         let at = now_ns();
+        let lease = at + LEASE_TTL_NS;
         let tx = self.write_tx()?;
         ensure_not_sealed(&tx, graph.as_str())?;
+
+        // Reclaim any expired claims first so a dead worker's node re-enters the
+        // ready set and can be handed out in this same call (spec-ops).
+        reclaim_expired_in(&tx, actor, graph, at)?;
 
         let node: Option<String> = tx
             .query_row(
@@ -460,11 +471,12 @@ impl Store {
         };
 
         // The same open→claimed compare-and-swap and status_changed logs `claim`
-        // writes, inlined so the select and claim stay in one transaction.
+        // writes, inlined so the select and claim stay in one transaction. The
+        // claim carries a fresh lease.
         let n = tx.execute(
-            "UPDATE nodes SET status = 'claimed' WHERE id = ?1 AND tombstoned = 0
-             AND status IN (SELECT name FROM statuses WHERE type = 'open')",
-            params![node],
+            "UPDATE nodes SET status = 'claimed', lease_expires_at = ?2 WHERE id = ?1
+             AND tombstoned = 0 AND status IN (SELECT name FROM statuses WHERE type = 'open')",
+            params![node, lease],
         )?;
         if n == 0 {
             return Err(Error::Conflict("status precondition not met"));
@@ -491,7 +503,7 @@ impl Store {
             name,
             content: serde_json::from_str(&content)?,
             status: Status::Claimed,
-            lease_expires_at: None,
+            lease_expires_at: Some(lease),
         }))
     }
 
@@ -583,9 +595,9 @@ impl Store {
         ))
     }
 
-    /// Release a `claimed` node back to `open`.
+    /// Release a `claimed` node back to `open`. Clears the lease.
     pub fn release(&mut self, actor: &str, node: &HashId) -> Result<()> {
-        self.transition(actor, node, "'claimed'", Status::Open)
+        self.transition(actor, node, "'claimed'", Status::Open, None)
     }
 
     /// Close an `open` or `claimed` node with a resolution (`done`/`failed`/
@@ -594,22 +606,74 @@ impl Store {
         if resolution.status_type() != StatusType::Closed {
             return Err(Error::Conflict("resolution must be a closed status"));
         }
-        self.transition(actor, node, "'open', 'claimed'", resolution)
+        self.transition(actor, node, "'open', 'claimed'", resolution, None)
     }
 
-    /// Reopen a `closed` node to `open`.
+    /// Reopen a `closed` node to `open`. Clears the lease.
     pub fn reopen(&mut self, actor: &str, node: &HashId) -> Result<()> {
-        self.transition(actor, node, "'closed'", Status::Open)
+        self.transition(actor, node, "'closed'", Status::Open, None)
+    }
+
+    /// Extend a claimed node's lease to `now + LEASE_TTL_NS` (spec-ops). Errors
+    /// with `Conflict` if the node is not currently claimed. Logs a `heartbeat`
+    /// event to the node and its graph.
+    pub fn heartbeat(&mut self, actor: &str, node: &HashId) -> Result<()> {
+        let at = now_ns();
+        let lease = at + LEASE_TTL_NS;
+        let tx = self.write_tx()?;
+        let gid = graph_of_node(&tx, node)?;
+        let n = tx.execute(
+            "UPDATE nodes SET lease_expires_at = ?2 WHERE id = ?1 AND tombstoned = 0
+             AND status IN (SELECT name FROM statuses WHERE type = 'claimed')",
+            params![node.as_str(), lease],
+        )?;
+        if n == 0 {
+            return Err(Error::Conflict("node is not claimed"));
+        }
+        append_log(&tx, "node", node.as_str(), at, "heartbeat", &json!({"actor": actor}))?;
+        append_log(
+            &tx,
+            "graph",
+            gid.as_str(),
+            at,
+            "heartbeat",
+            &json!({"actor": actor, "node": node.as_str()}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Flip every expired claimed node of `graph` back to `open`, clearing its
+    /// lease and logging a `lease_expired` graph event per node (spec-ops).
+    /// Returns the reclaimed count. A live (heartbeat) claim is never taken.
+    pub fn reclaim_expired(&mut self, actor: &str, graph: &HashId) -> Result<usize> {
+        let at = now_ns();
+        let tx = self.write_tx()?;
+        let n = reclaim_expired_in(&tx, actor, graph, at)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Checkpoint the WAL into the database (`TRUNCATE` mode), so committed rows
+    /// are not stranded in the `-wal` sidecar (spec-ops durable shutdown). The
+    /// pragma returns a status row, which is intentionally ignored.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// Compare-and-swap a node's status: succeed only if its current status type
-    /// is in `allowed_from_types` (a SQL fragment of quoted type literals).
+    /// is in `allowed_from_types` (a SQL fragment of quoted type literals). `lease`
+    /// sets `lease_expires_at` on success — `Some(ts)` when claiming, `None` to
+    /// clear it on release/close/reopen (spec-ops).
     fn transition(
         &mut self,
         actor: &str,
         node: &HashId,
         allowed_from_types: &str,
         new_status: Status,
+        lease: Option<i64>,
     ) -> Result<()> {
         let at = now_ns();
         let tx = self.write_tx()?;
@@ -617,10 +681,10 @@ impl Store {
         ensure_not_sealed(&tx, gid.as_str())?;
         // `allowed_from_types` is a fixed internal literal, never caller input.
         let sql = format!(
-            "UPDATE nodes SET status = ?2 WHERE id = ?1 AND tombstoned = 0
+            "UPDATE nodes SET status = ?2, lease_expires_at = ?3 WHERE id = ?1 AND tombstoned = 0
              AND status IN (SELECT name FROM statuses WHERE type IN ({allowed_from_types}))"
         );
-        let n = tx.execute(&sql, params![node.as_str(), new_status.as_str()])?;
+        let n = tx.execute(&sql, params![node.as_str(), new_status.as_str(), lease])?;
         if n == 0 {
             return Err(Error::Conflict("status precondition not met"));
         }
@@ -686,6 +750,44 @@ fn insert_edge(
     Ok(())
 }
 
+/// Flip every expired claimed node of `graph` back to `open` inside an open
+/// transaction: a claimed node with a non-null `lease_expires_at < now`. Clears
+/// the lease and appends a `lease_expired` graph event per node. Returns the
+/// count. Shared by `reclaim_expired` and `claim_next` (spec-ops). Affected ids
+/// are read first so each reclaim can be logged individually.
+fn reclaim_expired_in(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &str,
+    graph: &HashId,
+    now: i64,
+) -> Result<usize> {
+    let expired: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM nodes
+             WHERE graph_id = ?1 AND tombstoned = 0
+             AND status IN (SELECT name FROM statuses WHERE type = 'claimed')
+             AND lease_expires_at IS NOT NULL AND lease_expires_at < ?2",
+        )?;
+        let rows = stmt.query_map(params![graph.as_str(), now], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in &expired {
+        tx.execute(
+            "UPDATE nodes SET status = 'open', lease_expires_at = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        append_log(
+            tx,
+            "graph",
+            graph.as_str(),
+            now,
+            "lease_expired",
+            &json!({"actor": actor, "node": id}),
+        )?;
+    }
+    Ok(expired.len())
+}
+
 fn node_status(
     tx: &rusqlite::Transaction<'_>,
     node: &HashId,
@@ -698,4 +800,77 @@ fn node_status(
         )
         .optional()?;
     Ok(name.and_then(|s| Status::from_str(&s)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cog_core::Status;
+
+    /// Backdate a node's lease so it counts as expired. In-crate tests can reach
+    /// `conn` directly; the public API only ever sets a future lease.
+    fn expire_lease(store: &Store, node: &HashId) {
+        store
+            .conn
+            .execute(
+                "UPDATE nodes SET lease_expires_at = 0 WHERE id = ?1",
+                params![node.as_str()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn reclaim_flips_expired_claims_back_to_open() {
+        let mut s = Store::open_in_memory().unwrap();
+        let g = s.create_graph("t", "g", "", None).unwrap();
+        let a = s.add_node("t", &g.id, "n", &json!({})).unwrap();
+        s.claim("t", &a.id).unwrap();
+        expire_lease(&s, &a.id);
+
+        let n = s.reclaim_expired("t", &g.id).unwrap();
+        assert_eq!(n, 1, "the one expired claim is reclaimed");
+
+        let node = s.get_node(&a.id).unwrap().unwrap();
+        assert_eq!(node.status, Status::Open, "reclaim returns the node to open");
+        assert_eq!(node.lease_expires_at, None, "reclaim clears the lease");
+
+        // A live claim (fresh lease) is left alone.
+        s.claim("t", &a.id).unwrap();
+        assert_eq!(s.reclaim_expired("t", &g.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn reclaim_logs_a_lease_expired_event() {
+        let mut s = Store::open_in_memory().unwrap();
+        let g = s.create_graph("t", "g", "", None).unwrap();
+        let a = s.add_node("t", &g.id, "n", &json!({})).unwrap();
+        s.claim("t", &a.id).unwrap();
+        expire_lease(&s, &a.id);
+        s.reclaim_expired("t", &g.id).unwrap();
+
+        let logged = s
+            .graph_log(&g.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "lease_expired");
+        assert!(logged, "reclaim must log a lease_expired graph event");
+    }
+
+    #[test]
+    fn claim_next_reclaims_an_expired_node_then_hands_it_out() {
+        let mut s = Store::open_in_memory().unwrap();
+        let g = s.create_graph("t", "g", "", None).unwrap();
+        let a = s.add_node("t", &g.id, "n", &json!({})).unwrap();
+        s.add_edge("t", &g.id, &a.id, &g.omega).unwrap();
+
+        // A worker claims `a`, then dies: its lease expires.
+        let first = s.claim_next("t", &g.id).unwrap().unwrap();
+        assert_eq!(first.id, a.id);
+        expire_lease(&s, &a.id);
+
+        // The next caller reclaims the dead claim and is handed the same node.
+        let second = s.claim_next("t", &g.id).unwrap().unwrap();
+        assert_eq!(second.id, a.id, "expired node re-enters the ready set");
+        assert!(second.lease_expires_at.is_some(), "the re-dispatch carries a fresh lease");
+    }
 }

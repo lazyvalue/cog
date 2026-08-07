@@ -35,25 +35,26 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, name, content, status FROM nodes WHERE id = ?1",
+                "SELECT id, name, content, status, lease_expires_at FROM nodes WHERE id = ?1",
                 params![id.as_str()],
                 |r| {
                     let id: String = r.get(0)?;
                     let name: String = r.get(1)?;
                     let content: String = r.get(2)?;
                     let status: String = r.get(3)?;
-                    Ok((id, name, content, status))
+                    let lease_expires_at: Option<i64> = r.get(4)?;
+                    Ok((id, name, content, status, lease_expires_at))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((id, name, content, status)) => Ok(Some(Node {
+            Some((id, name, content, status, lease_expires_at)) => Ok(Some(Node {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
-                lease_expires_at: None,
+                lease_expires_at,
             })),
         }
     }
@@ -79,10 +80,11 @@ impl Store {
     /// A graph's nodes. Tombstoned nodes are excluded unless `include_tombstoned`.
     pub fn list_nodes(&self, graph: &HashId, include_tombstoned: bool) -> Result<Vec<Node>> {
         let sql = if include_tombstoned {
-            "SELECT id, name, content, status FROM nodes WHERE graph_id = ?1 ORDER BY created_at"
+            "SELECT id, name, content, status, lease_expires_at FROM nodes
+             WHERE graph_id = ?1 ORDER BY created_at"
         } else {
-            "SELECT id, name, content, status FROM nodes WHERE graph_id = ?1 AND tombstoned = 0
-             ORDER BY created_at"
+            "SELECT id, name, content, status, lease_expires_at FROM nodes
+             WHERE graph_id = ?1 AND tombstoned = 0 ORDER BY created_at"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![graph.as_str()], |r| {
@@ -91,17 +93,18 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, name, content, status) = row?;
+            let (id, name, content, status, lease_expires_at) = row?;
             out.push(Node {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
-                lease_expires_at: None,
+                lease_expires_at,
             });
         }
         Ok(out)
