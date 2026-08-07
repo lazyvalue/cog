@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cog_core::HashId;
+use cog_core::{id, HashId};
 
 #[derive(Parser)]
 #[command(name = "cog", version, about = "Agent work orchestration and communication")]
@@ -28,7 +28,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::HashId { content } => {
-            let id = HashId::of(content.as_bytes());
+            // Demo only; real id derivation (creator, timestamp, nonce, adaptive
+            // length, uniqueness loop) lives in cog-store once spec-cli lands.
+            let id: HashId = id::HashId::derive(&[&content], id::MIN_LEN);
             let out = serde_json::json!({ "id": id.as_str() });
             println!("{}", serde_json::to_string(&out)?);
         }
