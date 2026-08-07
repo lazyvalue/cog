@@ -36,8 +36,12 @@ The graph substrate is specified in
 - `/spec` — a round-based interview that drives every open decision to a settled
   answer, sharpens `DOMAIN.md` and records ADRs inline, and writes the spec under
   `docs/specs/`.
-- `/implement` — build an approved spec: the build/check/`/code-review` loop,
-  tests at the seams, spec status kept current, deviations noted.
+- `/plan` — decompose a spec into a **cog graph** of tasks (nodes = units, edges =
+  dependencies) so the parallelizable frontier is explicit. Dogfoods cog.
+- `/implement` — build an approved spec, or **drive a cog graph** from `/plan`
+  (claim ready nodes, spawn a subagent each, close them): the build/check/
+  `/code-review` loop, tests at the seams, spec status kept current, deviations
+  noted.
 - `/worklog` — checkpoint a session under `docs/worklog/`; update `docs/backlog.md`.
 
 `DOMAIN.md` is the glossary; `docs/decisions/` holds ADRs (light format —

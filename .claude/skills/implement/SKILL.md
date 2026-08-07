@@ -9,6 +9,38 @@ Turn a spec into working, tested code. Keep the spec, glossary, and records in
 sync as you go, and surface deviations rather than absorbing them silently — that
 is cog's whole premise.
 
+## Driving a cog graph
+
+When the work has been planned into a **cog graph** (via `/plan`), execute the
+graph rather than working freehand — this makes parallelism explicit and records
+progress and deviations durably. This is cog running cog's own work.
+
+Preconditions: a running `cogd` (see `/plan`); use an actor id (your agent name)
+for claims. Loop until the graph is `Complete` — its omega closes:
+
+1. **Read the frontier.** `cog graph ready <graph>` is exactly the tasks that can
+   run now.
+2. **Dispatch.** For each ready node — in parallel where they are file-independent
+   — `cog node claim <node> --actor <you>`, read `cog node get <node>` for its
+   content, and spawn a **subagent** to execute that unit, running the per-unit loop
+   below on the node's `description` / `done_when`. One subagent per ready node
+   exploits the frontier. When two ready nodes may touch the same files, serialize
+   them or give each subagent an isolated worktree.
+3. **Record the outcome.** On success, `cog node close <node> --resolution done`.
+   On failure, `cog node close <node> --resolution failed` (or release it) and
+   surface why. The graph log keeps the record either way.
+4. **Deviate explicitly.** If a unit reveals new work or a wrong dependency, change
+   the graph — `cog node add` / `cog edge add` / `cog edge remove` — and note it.
+   The graph is meant to be mutated as reality diverges from the plan; that record
+   is the reason cog exists.
+5. Recompute the frontier and continue. When only omega remains ready, claim and
+   close it — the graph is `Complete`.
+
+Each node's execution still follows the per-unit loop (boundary tests first,
+build/check/`/code-review`, deviations noted): the graph orchestrates, the loop is
+what happens inside each node. Without a graph, implement the spec directly, as
+below.
+
 ## Read first
 
 - The spec(s) named for implementation.
