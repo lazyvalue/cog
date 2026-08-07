@@ -22,10 +22,20 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
   render), **`claim-next`** dispatch primitive (with **`--wait`** long-poll),
   **`--field`** extraction, one-call **import**. The four dogfooding gaps, closed;
   `claim-next --wait` makes cog a real work queue. Verified end to end.
+- **Ops** — `spec-ops` ACTIVE: **leases** (heartbeat + reclaim of dead workers),
+  **durable shutdown** (SIGTERM checkpoint + `admin checkpoint`), **`graph watch`**
+  (SSE). Verified end to end, including surviving SIGTERM + WAL deletion.
 
 ## Open
 
-- **Log filtering** — `DEFERRED` — `graph log --kind <k>` / per-node filters.
+- **Node output + inputs** — `READY` (next) — `close --output <json>` stores an
+  output on the node; `node inputs <id>` returns predecessors' outputs; opt-in
+  `claim-next --with-inputs` bundles `{node, inputs}` (option 3 — claim stays a
+  bare node by default). The "communication" half of the brief.
+- **Topics on updates** — `READY` — `node update <id> --topic <t> --data <json>` +
+  `graph updates <g> --topic <t>` grouped by node. Subsumes a deviation view and
+  log filtering; operator picks the topics.
+- **Log filtering** — subsumed by topics on updates (above).
 - **Address nodes by name** — `DEFERRED` — `cog node claim <name> --graph <g>`;
   needs graph-scoped name resolution (names are mandatory now but non-unique).
 - **id human-facing prefix** — `DEFERRED` — currently empty; decide a scheme.

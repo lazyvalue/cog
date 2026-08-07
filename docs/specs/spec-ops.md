@@ -1,6 +1,6 @@
 # spec-ops — leases, durable shutdown, live watch
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-07
 
 Reliability and observability for running cog as a work queue: claim **leases** so a
@@ -82,3 +82,9 @@ event until interrupted.
 
 - 2026-08-07 — DRAFT — initial draft. Built autonomously by dogfooding
   `/plan` → `/implement`.
+- 2026-08-07 — ACTIVE — implemented across `cog-core` (Node.lease_expires_at),
+  `cog-store` (migration 0004, leases/heartbeat/reclaim/checkpoint), `cogd`
+  (heartbeat/reclaim-stale/checkpoint/SSE endpoints + graceful shutdown), and `cog`
+  (`node heartbeat`, `graph reclaim-stale`, `admin checkpoint`, `graph watch`).
+  Verified: lease on claim, watch stream, checkpoint truncation, and durable
+  survival of SIGTERM + WAL deletion.
