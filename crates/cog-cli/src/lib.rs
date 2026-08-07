@@ -73,8 +73,18 @@ pub enum GraphCmd {
     Seal { id: String },
     /// Unseal a graph.
     Unseal { id: String },
+    /// Mark a graph as a prototype.
+    Prototype { id: String },
+    /// Clear a graph's prototype mark.
+    Unprototype { id: String },
+    /// Clone a prototype graph into a new graph.
+    Clone { source: String, target: String },
     /// List all graphs.
-    List,
+    List {
+        /// List only prototype graphs.
+        #[arg(long)]
+        prototypes: bool,
+    },
     /// Get a graph.
     Get { id: String },
     /// Get a graph's derived state.
@@ -324,7 +334,20 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
         }
         GraphCmd::Seal { id } => post("/v1/graph/seal", json!({ "id": id })),
         GraphCmd::Unseal { id } => post("/v1/graph/unseal", json!({ "id": id })),
-        GraphCmd::List => get("/v1/graphs".to_owned()),
+        GraphCmd::Prototype { id } => post("/v1/graph/prototype", json!({ "id": id })),
+        GraphCmd::Unprototype { id } => post("/v1/graph/unprototype", json!({ "id": id })),
+        GraphCmd::Clone { source, target } => post(
+            "/v1/graph/clone",
+            json!({ "source": source, "target": target }),
+        ),
+        GraphCmd::List { prototypes } => {
+            let path = if *prototypes {
+                "/v1/graphs?prototype=true".to_owned()
+            } else {
+                "/v1/graphs".to_owned()
+            };
+            get(path)
+        }
         GraphCmd::Get { id } => get(format!("/v1/graph/{id}")),
         GraphCmd::Status { id } => get(format!("/v1/graph/{id}/status")),
         GraphCmd::Ready { id } => get(format!("/v1/graph/{id}/ready")),
@@ -569,6 +592,35 @@ mod tests {
 
         let get = req_of(&["cog", "graph", "get", "g1"]);
         assert_eq!(get.path, "/v1/graph/g1");
+    }
+
+    #[test]
+    fn maps_graph_list_prototypes() {
+        let all = req_of(&["cog", "graph", "list", "--prototypes"]);
+        assert_eq!(all.method, Method::Get);
+        assert_eq!(all.path, "/v1/graphs?prototype=true");
+        assert_eq!(all.body, None);
+    }
+
+    #[test]
+    fn maps_graph_prototype_and_unprototype() {
+        let proto = req_of(&["cog", "graph", "prototype", "g1"]);
+        assert_eq!(proto.method, Method::Post);
+        assert_eq!(proto.path, "/v1/graph/prototype");
+        assert_eq!(proto.body.unwrap(), json!({ "id": "g1" }));
+
+        let unproto = req_of(&["cog", "graph", "unprototype", "g1"]);
+        assert_eq!(unproto.method, Method::Post);
+        assert_eq!(unproto.path, "/v1/graph/unprototype");
+        assert_eq!(unproto.body.unwrap(), json!({ "id": "g1" }));
+    }
+
+    #[test]
+    fn maps_graph_clone() {
+        let r = req_of(&["cog", "graph", "clone", "src", "dst"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/graph/clone");
+        assert_eq!(r.body.unwrap(), json!({ "source": "src", "target": "dst" }));
     }
 
     #[test]
