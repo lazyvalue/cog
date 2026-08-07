@@ -5,7 +5,7 @@
 //! local state.
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -51,6 +51,11 @@ pub enum Command {
     Edge {
         #[command(subcommand)]
         cmd: EdgeCmd,
+    },
+    /// Admin commands.
+    Admin {
+        #[command(subcommand)]
+        cmd: AdminCmd,
     },
 }
 
@@ -117,6 +122,10 @@ pub enum GraphCmd {
     /// Import a whole graph (nodes + edges) from a spec: inline JSON, @file, or
     /// - for stdin.
     Import { spec: String },
+    /// Reclaim a graph's expired (stale) claimed nodes.
+    ReclaimStale { graph: String },
+    /// Watch a graph's event stream, printing each event until interrupted.
+    Watch { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -160,10 +169,18 @@ pub enum NodeCmd {
         #[arg(long)]
         resolution: Resolution,
     },
+    /// Extend a claimed node's lease (heartbeat).
+    Heartbeat { id: String },
     /// Get a node.
     Get { id: String },
     /// Read a node's log.
     Log { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminCmd {
+    /// Checkpoint the WAL into the database.
+    Checkpoint,
 }
 
 #[derive(Debug, Subcommand)]
@@ -323,6 +340,7 @@ pub fn build_request(command: &Command) -> Result<Request> {
         Command::Graph { cmd } => build_graph(cmd)?,
         Command::Node { cmd } => build_node(cmd)?,
         Command::Edge { cmd } => build_edge(cmd),
+        Command::Admin { cmd } => build_admin(cmd),
     };
     Ok(req)
 }
@@ -395,6 +413,10 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             get(format!("/v1/graph/{id}/render?mode={mode}"))
         }
         GraphCmd::Import { spec } => post("/v1/graph/import", resolve_json_input(spec)?),
+        GraphCmd::ReclaimStale { graph } => {
+            post("/v1/graph/reclaim-stale", json!({ "graph": graph }))
+        }
+        GraphCmd::Watch { id } => get(format!("/v1/graph/{id}/events")),
     };
     Ok(req)
 }
@@ -432,10 +454,21 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
             "/v1/node/close",
             json!({ "node": id, "resolution": resolution.as_str() }),
         ),
+        NodeCmd::Heartbeat { id } => post("/v1/node/heartbeat", json!({ "node": id })),
         NodeCmd::Get { id } => get(format!("/v1/node/{id}")),
         NodeCmd::Log { id } => get(format!("/v1/node/{id}/log")),
     };
     Ok(req)
+}
+
+fn build_admin(cmd: &AdminCmd) -> Request {
+    match cmd {
+        AdminCmd::Checkpoint => Request {
+            method: Method::Post,
+            path: "/v1/admin/checkpoint".to_owned(),
+            body: None,
+        },
+    }
 }
 
 fn build_edge(cmd: &EdgeCmd) -> Request {
@@ -461,6 +494,25 @@ fn is_render(command: &Command) -> bool {
             cmd: GraphCmd::Render { .. }
         }
     )
+}
+
+/// Whether a command is `graph watch`, which streams Server-Sent Events instead
+/// of reading one response body.
+fn is_watch(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Graph {
+            cmd: GraphCmd::Watch { .. }
+        }
+    )
+}
+
+/// The payload of a Server-Sent Events `data:` line, if the line is one. Comment
+/// (`:`) lines, blanks, and other fields return `None`. Factored out so the SSE
+/// framing is testable without a live stream.
+pub fn sse_data_line(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("data:")?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 /// Whether a command is `node claim-next`, which has special response handling
@@ -590,6 +642,7 @@ fn execute(cli: Cli) -> Result<i32> {
 
     let render = is_render(&cli.command);
     let claim_next = is_claim_next(&cli.command);
+    let watch = is_watch(&cli.command);
     let field = cli.field.clone();
     let req = build_request(&cli.command)?;
     let full = format!("{}{}", url.trim_end_matches('/'), req.path);
@@ -597,11 +650,20 @@ fn execute(cli: Cli) -> Result<i32> {
     let client = reqwest::blocking::Client::new();
     let mut builder = match req.method {
         Method::Get => client.get(&full),
-        Method::Post => client
-            .post(&full)
-            .header("X-Cog-Actor", &actor)
-            .json(&req.body.unwrap_or_else(|| json!({}))),
+        Method::Post => {
+            let mut b = client.post(&full).header("X-Cog-Actor", &actor);
+            // A no-body mutation (e.g. admin checkpoint) sends no JSON body.
+            if let Some(body) = req.body {
+                b = b.json(&body);
+            }
+            b
+        }
     };
+
+    // The watch stream is long-lived; it must never carry a read timeout.
+    if watch {
+        return stream_watch(builder, &url);
+    }
 
     // A `--wait` long-poll must not be cut off by the client's timeout before
     // the server's own deadline.
@@ -641,6 +703,36 @@ fn execute(cli: Cli) -> Result<i32> {
         eprintln!("{text}");
         Ok(1)
     }
+}
+
+/// Connect a `graph watch` request and print each SSE `data:` payload to stdout
+/// as it arrives, one JSON object per line, until the connection closes or the
+/// process is interrupted. Comment (`:`) and blank lines are ignored.
+fn stream_watch(builder: reqwest::blocking::RequestBuilder, url: &str) -> Result<i32> {
+    let resp = match builder.send() {
+        Ok(resp) => resp,
+        Err(_) => {
+            eprintln!("no cog server at {url}");
+            return Ok(1);
+        }
+    };
+
+    if !resp.status().is_success() {
+        let text = resp.text().context("reading response body")?;
+        eprintln!("{text}");
+        return Ok(1);
+    }
+
+    let mut stdout = std::io::stdout();
+    let reader = BufReader::new(resp);
+    for line in reader.lines() {
+        let line = line.context("reading event stream")?;
+        if let Some(payload) = sse_data_line(&line) {
+            writeln!(stdout, "{payload}").context("writing event")?;
+            stdout.flush().context("flushing event")?;
+        }
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -965,6 +1057,60 @@ mod tests {
         assert!(is_render(&render.command));
         let get = Cli::try_parse_from(["cog", "graph", "get", "g1"]).unwrap();
         assert!(!is_render(&get.command));
+    }
+
+    #[test]
+    fn maps_node_heartbeat() {
+        let r = req_of(&["cog", "node", "heartbeat", "n1"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/heartbeat");
+        assert_eq!(r.body.unwrap(), json!({ "node": "n1" }));
+    }
+
+    #[test]
+    fn maps_graph_reclaim_stale() {
+        let r = req_of(&["cog", "graph", "reclaim-stale", "g1"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/graph/reclaim-stale");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
+    }
+
+    #[test]
+    fn maps_admin_checkpoint() {
+        let r = req_of(&["cog", "admin", "checkpoint"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/admin/checkpoint");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
+    fn maps_graph_watch() {
+        let r = req_of(&["cog", "graph", "watch", "g1"]);
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.path, "/v1/graph/g1/events");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
+    fn watch_command_is_detected() {
+        let watch = Cli::try_parse_from(["cog", "graph", "watch", "g1"]).unwrap();
+        assert!(is_watch(&watch.command));
+        let get = Cli::try_parse_from(["cog", "graph", "get", "g1"]).unwrap();
+        assert!(!is_watch(&get.command));
+    }
+
+    #[test]
+    fn sse_data_line_extracts_payload() {
+        assert_eq!(sse_data_line("data: {\"x\":1}"), Some("{\"x\":1}"));
+        // No space after the colon is also valid SSE framing.
+        assert_eq!(sse_data_line("data:{\"x\":1}"), Some("{\"x\":1}"));
+    }
+
+    #[test]
+    fn sse_data_line_ignores_comments_and_blanks() {
+        assert_eq!(sse_data_line(": keep-alive"), None);
+        assert_eq!(sse_data_line(""), None);
+        assert_eq!(sse_data_line("event: update"), None);
     }
 
     #[test]
