@@ -3,6 +3,8 @@
 //! transitions and content edits log to both the node and the graph
 //! (spec-storage, ADR-0002).
 
+use std::collections::HashMap;
+
 use cog_core::{Graph, HashId, Node, Status, StatusType};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -385,37 +387,7 @@ impl Store {
             params![graph.as_str()],
             |r| r.get(0),
         )?;
-        if from.as_str() == omega {
-            return Err(Error::Conflict("the omega node has no outgoing edges"));
-        }
-        if from == to {
-            return Err(Error::Cycle);
-        }
-
-        // Adding from→to closes a cycle iff `from` is already reachable from `to`.
-        let creates_cycle = {
-            let mut stmt = tx.prepare(
-                "WITH RECURSIVE reach(id) AS (
-                    SELECT ?2
-                    UNION
-                    SELECT e.to_id FROM edges e
-                    JOIN reach r ON e.from_id = r.id
-                    JOIN nodes tn ON tn.id = e.to_id
-                    WHERE e.graph_id = ?1 AND e.tombstoned = 0 AND tn.tombstoned = 0
-                 )
-                 SELECT 1 FROM reach WHERE id = ?3 LIMIT 1",
-            )?;
-            stmt.exists(params![graph.as_str(), to.as_str(), from.as_str()])?
-        };
-        if creates_cycle {
-            return Err(Error::Cycle);
-        }
-
-        tx.execute(
-            "INSERT INTO edges(graph_id, from_id, to_id, tombstoned) VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(graph_id, from_id, to_id) DO UPDATE SET tombstoned = 0",
-            params![graph.as_str(), from.as_str(), to.as_str()],
-        )?;
+        insert_edge(&tx, graph, from, to, &omega)?;
         append_log(
             &tx,
             "graph",
@@ -462,6 +434,151 @@ impl Store {
     /// Claim an `open` node. Fails if it is not currently open (compare-and-swap).
     pub fn claim(&mut self, actor: &str, node: &HashId) -> Result<()> {
         self.transition(actor, node, "'open'", Status::Claimed)
+    }
+
+    /// Atomically claim one **ready** node of `graph` and return it, the natural
+    /// work-dispatch primitive (spec-ergonomics). The choice is deterministic —
+    /// the smallest-id ready node — and `None` means nothing is ready. The
+    /// select and the `open→claimed` compare-and-swap share one transaction, so
+    /// it is race-free under the single writer.
+    pub fn claim_next(&mut self, actor: &str, graph: &HashId) -> Result<Option<Node>> {
+        let at = now_ns();
+        let tx = self.write_tx()?;
+        ensure_not_sealed(&tx, graph.as_str())?;
+
+        let node: Option<String> = tx
+            .query_row(
+                "SELECT node_id FROM ready_nodes WHERE graph_id = ?1 ORDER BY node_id LIMIT 1",
+                params![graph.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let node = match node {
+            None => return Ok(None),
+            Some(id) => id,
+        };
+
+        // The same open→claimed compare-and-swap and status_changed logs `claim`
+        // writes, inlined so the select and claim stay in one transaction.
+        let n = tx.execute(
+            "UPDATE nodes SET status = 'claimed' WHERE id = ?1 AND tombstoned = 0
+             AND status IN (SELECT name FROM statuses WHERE type = 'open')",
+            params![node],
+        )?;
+        if n == 0 {
+            return Err(Error::Conflict("status precondition not met"));
+        }
+        let to = Status::Claimed.as_str();
+        append_log(&tx, "node", &node, at, "status_changed", &json!({"actor": actor, "to": to}))?;
+        append_log(
+            &tx,
+            "graph",
+            graph.as_str(),
+            at,
+            "status_changed",
+            &json!({"actor": actor, "node": node, "to": to}),
+        )?;
+
+        let (name, content) = tx.query_row(
+            "SELECT name, content FROM nodes WHERE id = ?1",
+            params![node],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        tx.commit()?;
+        Ok(Some(Node {
+            id: HashId::from_stored(node),
+            name,
+            content: serde_json::from_str(&content)?,
+            status: Status::Claimed,
+        }))
+    }
+
+    /// Create a whole graph — its omega, every named node, then every edge — in
+    /// one transaction (spec-ergonomics). `nodes` is `(name, content)`; `edges`
+    /// is `(from_name, to_name)`, resolved through a name→id map seeded with the
+    /// reserved name `"omega"`. Node names must be unique within the import;
+    /// edges are inserted through the normal cycle-checked path. Returns the
+    /// graph and the name→id map (including `"omega"`). All-or-nothing.
+    pub fn import_graph(
+        &mut self,
+        actor: &str,
+        name: &str,
+        description: &str,
+        omega_content: Option<&Value>,
+        nodes: &[(String, Value)],
+        edges: &[(String, String)],
+    ) -> Result<(Graph, Vec<(String, HashId)>)> {
+        let at = now_ns();
+        let omega_str = match omega_content {
+            Some(v) => serde_json::to_string(v)?,
+            None => "{}".to_string(),
+        };
+        let tx = self.write_tx()?;
+        let gid = alloc_graph_id(&tx, name, description, at)?;
+        let oid = alloc_node_id(&tx, &omega_str, actor, at)?;
+        tx.execute(
+            "INSERT INTO graphs(id, name, description, omega_node_id, sealed, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![gid.as_str(), name, description, oid.as_str(), at],
+        )?;
+        tx.execute(
+            "INSERT INTO nodes(id, graph_id, name, content, status, tombstoned, created_at)
+             VALUES (?1, ?2, 'omega', ?3, 'open', 0, ?4)",
+            params![oid.as_str(), gid.as_str(), omega_str, at],
+        )?;
+
+        // name→id, seeded with the reserved omega name so edges may target it.
+        let mut index: HashMap<String, HashId> = HashMap::new();
+        index.insert("omega".to_string(), oid.clone());
+        let mut ids: Vec<(String, HashId)> = vec![("omega".to_string(), oid.clone())];
+
+        for (nname, content) in nodes {
+            if index.contains_key(nname) {
+                return Err(Error::Conflict("duplicate node name in import"));
+            }
+            let content_str = serde_json::to_string(content)?;
+            let nid = alloc_node_id(&tx, &content_str, actor, now_ns())?;
+            tx.execute(
+                "INSERT INTO nodes(id, graph_id, name, content, status, tombstoned, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 0, ?5)",
+                params![nid.as_str(), gid.as_str(), nname, content_str, at],
+            )?;
+            index.insert(nname.clone(), nid.clone());
+            ids.push((nname.clone(), nid));
+        }
+
+        for (from_name, to_name) in edges {
+            let from = index
+                .get(from_name)
+                .ok_or(Error::Conflict("edge references unknown node"))?;
+            let to = index
+                .get(to_name)
+                .ok_or(Error::Conflict("edge references unknown node"))?;
+            insert_edge(&tx, &gid, from, to, oid.as_str())?;
+        }
+
+        // One graph-log event carries the whole import; per-node/edge events are
+        // omitted (the base facts are already written).
+        append_log(
+            &tx,
+            "graph",
+            gid.as_str(),
+            at,
+            "graph_imported",
+            &json!({"actor": actor, "nodes": nodes.len(), "edges": edges.len()}),
+        )?;
+        tx.commit()?;
+        Ok((
+            Graph {
+                id: gid,
+                name: name.to_string(),
+                description: description.to_string(),
+                omega: oid,
+                sealed: false,
+                prototype: false,
+            },
+            ids,
+        ))
     }
 
     /// Release a `claimed` node back to `open`.
@@ -518,6 +635,53 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Validate and insert a `from → to` edge inside an open transaction: endpoints
+/// must be live nodes of `graph`, `from` is not omega, and the edge must not
+/// close a cycle. Idempotent (re-adds a tombstoned edge). Does not log — the
+/// caller owns the log entry (one per `add_edge`, one per `import_graph`).
+fn insert_edge(
+    tx: &rusqlite::Transaction<'_>,
+    graph: &HashId,
+    from: &HashId,
+    to: &HashId,
+    omega: &str,
+) -> Result<()> {
+    ensure_node_in_graph(tx, from, graph)?;
+    ensure_node_in_graph(tx, to, graph)?;
+    if from.as_str() == omega {
+        return Err(Error::Conflict("the omega node has no outgoing edges"));
+    }
+    if from == to {
+        return Err(Error::Cycle);
+    }
+
+    // Adding from→to closes a cycle iff `from` is already reachable from `to`.
+    let creates_cycle = {
+        let mut stmt = tx.prepare(
+            "WITH RECURSIVE reach(id) AS (
+                SELECT ?2
+                UNION
+                SELECT e.to_id FROM edges e
+                JOIN reach r ON e.from_id = r.id
+                JOIN nodes tn ON tn.id = e.to_id
+                WHERE e.graph_id = ?1 AND e.tombstoned = 0 AND tn.tombstoned = 0
+             )
+             SELECT 1 FROM reach WHERE id = ?3 LIMIT 1",
+        )?;
+        stmt.exists(params![graph.as_str(), to.as_str(), from.as_str()])?
+    };
+    if creates_cycle {
+        return Err(Error::Cycle);
+    }
+
+    tx.execute(
+        "INSERT INTO edges(graph_id, from_id, to_id, tombstoned) VALUES (?1, ?2, ?3, 0)
+         ON CONFLICT(graph_id, from_id, to_id) DO UPDATE SET tombstoned = 0",
+        params![graph.as_str(), from.as_str(), to.as_str()],
+    )?;
+    Ok(())
 }
 
 fn node_status(

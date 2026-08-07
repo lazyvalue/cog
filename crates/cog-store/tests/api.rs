@@ -432,3 +432,116 @@ fn same_content_nodes_get_distinct_ids() {
     let b = s.add_node(ACTOR, &g.id, "n", &json!({"same": true})).unwrap();
     assert_ne!(a.id, b.id);
 }
+
+#[test]
+fn claim_next_takes_the_smallest_ready_node_then_none() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "alpha", &json!({"n": "a"})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+
+    // Only `a` is ready (omega waits on it); claim-next returns it, now claimed.
+    let first = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
+    assert_eq!(first.id, a.id);
+    assert_eq!(first.name, "alpha");
+    assert_eq!(first.status, Status::Claimed);
+
+    // Nothing else is ready while `a` is claimed.
+    assert!(s.claim_next(ACTOR, &g.id).unwrap().is_none());
+
+    // Closing `a` unblocks omega, which claim-next then hands out.
+    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    let second = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
+    assert_eq!(second.id, g.omega);
+    assert_eq!(second.status, Status::Claimed);
+
+    // Now the whole graph is drained.
+    assert!(s.claim_next(ACTOR, &g.id).unwrap().is_none());
+}
+
+#[test]
+fn claim_next_is_deterministic_smallest_id() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    // Two independent roots, both ready at once.
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "b", &json!({"n": "b"})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+    s.add_edge(ACTOR, &g.id, &b.id, &g.omega).unwrap();
+
+    let smaller = if a.id.as_str() < b.id.as_str() { &a.id } else { &b.id };
+    let picked = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
+    assert_eq!(&picked.id, smaller);
+}
+
+#[test]
+fn import_graph_builds_nodes_and_edges_in_one_call() {
+    let mut s = store();
+    let (g, ids) = s
+        .import_graph(
+            ACTOR,
+            "imported",
+            "desc",
+            None,
+            &[
+                ("a".to_string(), json!({"n": "a"})),
+                ("b".to_string(), json!({"n": "b"})),
+            ],
+            &[
+                ("a".to_string(), "b".to_string()),
+                ("b".to_string(), "omega".to_string()),
+            ],
+        )
+        .unwrap();
+
+    // The graph and its omega exist.
+    assert_eq!(s.get_graph(&g.id).unwrap().unwrap().name, "imported");
+
+    let map: std::collections::HashMap<_, _> = ids.iter().cloned().collect();
+    assert!(map.contains_key("a") && map.contains_key("b") && map.contains_key("omega"));
+    assert_eq!(map["omega"], g.omega);
+
+    // Both named nodes exist with the right names.
+    assert_eq!(s.get_node(&map["a"]).unwrap().unwrap().name, "a");
+    assert_eq!(s.get_node(&map["b"]).unwrap().unwrap().name, "b");
+
+    // Edges a→b→omega: only `a` is a ready root.
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![map["a"].clone()]);
+    s.claim(ACTOR, &map["a"]).unwrap();
+    s.close(ACTOR, &map["a"], Status::Done).unwrap();
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![map["b"].clone()]);
+    s.claim(ACTOR, &map["b"]).unwrap();
+    s.close(ACTOR, &map["b"], Status::Done).unwrap();
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![g.omega.clone()]);
+}
+
+#[test]
+fn import_graph_rejects_duplicate_node_names() {
+    let mut s = store();
+    let r = s.import_graph(
+        ACTOR,
+        "g",
+        "",
+        None,
+        &[
+            ("dup".to_string(), json!({})),
+            ("dup".to_string(), json!({})),
+        ],
+        &[],
+    );
+    assert!(matches!(r, Err(Error::Conflict(_))));
+}
+
+#[test]
+fn import_graph_rejects_edge_to_unknown_node() {
+    let mut s = store();
+    let r = s.import_graph(
+        ACTOR,
+        "g",
+        "",
+        None,
+        &[("a".to_string(), json!({}))],
+        &[("a".to_string(), "ghost".to_string())],
+    );
+    assert!(matches!(r, Err(Error::Conflict(_))));
+}
