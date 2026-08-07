@@ -1,6 +1,6 @@
 # spec-render — graph rendering
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 A read that renders a graph's structure as text in one of two modes: **ascii** (a
@@ -72,3 +72,6 @@ database or HTTP.
 
 - 2026-08-06 — DRAFT — initial draft. Built autonomously by dogfooding
   `/plan` → `/implement`.
+- 2026-08-06 — ACTIVE — implemented in `cog-core` (render module), `cogd`
+  (`GET /v1/graph/{id}/render`), and `cog` (`graph render [--mermaid]`). Verified
+  live.
