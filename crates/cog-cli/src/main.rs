@@ -1,7 +1,6 @@
 //! `cog` — the cog client. See docs/specs/spec-cli.md.
-//! Scaffold; the client is implemented in the next unit.
+//! Thin wrapper; the client logic lives in the library.
 
 fn main() {
-    eprintln!("cog: not yet implemented");
-    std::process::exit(1);
+    std::process::exit(cog_cli::run());
 }

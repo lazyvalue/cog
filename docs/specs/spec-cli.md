@@ -1,6 +1,6 @@
 # spec-cli — cog client
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 `cog`, the command-line client. It turns `cog <noun> <verb>` invocations into HTTP
@@ -105,3 +105,5 @@ maps to the `spec-server` route noted.
 
 - 2026-08-06 — DRAFT — initial draft. Client half of ADR-0006; builds on
   `spec-server`.
+- 2026-08-06 — ACTIVE — implemented as the `cog-cli` crate (`cog`, reqwest + kdl).
+  Verified end to end against a live `cogd`.

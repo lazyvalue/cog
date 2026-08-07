@@ -7,17 +7,13 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 
 ## Done
 
-- **Graph substrate** — `spec-graph` + `spec-storage` `ACTIVE`, implemented in
-  `cog-core` + `cog-store`. See the 2026-08-06 worklog.
+- **Graph substrate** — `spec-graph` + `spec-storage` ACTIVE, implemented in
+  `cog-core` + `cog-store`.
+- **Client/server** — `spec-server` + `spec-cli` ACTIVE, implemented as `cogd`
+  (`cog-server`) and `cog` (`cog-cli`); discovery reads added to `cog-store`.
+  Verified end to end.
 
 ## Open
-
-- **Write `spec-cli`** — `READY` — `spec-server` (DRAFT) now exists; client
-  decisions already settled (ADR-0006, noun-verb commands, locator/actor/config
-  precedence, JSON I/O). A thin client spec over the server's wire protocol.
-- **Implement `cogd` + `cog` + store discovery reads** — `READY` (after the
-  specs) — the two binaries per `spec-server`/`spec-cli`; add `list_graphs` /
-  `list_nodes` to `cog-store` (the `spec-storage` revision).
 
 ## Notes
 

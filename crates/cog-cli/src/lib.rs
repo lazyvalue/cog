@@ -1,0 +1,616 @@
+//! `cog` — the cog client. See docs/specs/spec-cli.md.
+//!
+//! A thin client: parse arguments, resolve configuration, make one HTTP request
+//! to `cogd`, and print the JSON response. It holds no domain logic and keeps no
+//! local state.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+
+/// Default server base URL when no flag, env, or config supplies one.
+pub const DEFAULT_URL: &str = "http://127.0.0.1:7666";
+
+/// The command-line surface. Mirrors the spec-cli command table exactly.
+#[derive(Debug, Parser)]
+#[command(name = "cog", version, about = "The cog client — talks to cogd over HTTP.")]
+pub struct Cli {
+    /// Server base URL (default http://127.0.0.1:7666).
+    #[arg(long, global = true, env = "COG_ADDR")]
+    pub server: Option<String>,
+
+    /// Actor id for mutations (defaults to the OS user).
+    #[arg(long, global = true, env = "COG_ACTOR")]
+    pub actor: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Graph commands.
+    Graph {
+        #[command(subcommand)]
+        cmd: GraphCmd,
+    },
+    /// Node commands.
+    Node {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    },
+    /// Edge commands.
+    Edge {
+        #[command(subcommand)]
+        cmd: EdgeCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GraphCmd {
+    /// Create a graph.
+    Create {
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Omega (terminal) node content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        omega: Option<String>,
+    },
+    /// Edit a graph's name and/or description.
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Seal a graph.
+    Seal { id: String },
+    /// Unseal a graph.
+    Unseal { id: String },
+    /// List all graphs.
+    List,
+    /// Get a graph.
+    Get { id: String },
+    /// Get a graph's derived state.
+    Status { id: String },
+    /// List a graph's ready node ids.
+    Ready { id: String },
+    /// List a graph's island node ids.
+    Islands { id: String },
+    /// List a graph's nodes.
+    Nodes {
+        id: String,
+        #[arg(long)]
+        include_tombstoned: bool,
+    },
+    /// List a graph's edges.
+    Edges { id: String },
+    /// Read a graph's log.
+    Log { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodeCmd {
+    /// Add a node to a graph.
+    Add {
+        graph: String,
+        /// Node content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+    },
+    /// Edit a node's content.
+    Edit {
+        id: String,
+        /// Node content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+    },
+    /// Remove (tombstone) a node.
+    Remove { id: String },
+    /// Claim a node.
+    Claim { id: String },
+    /// Release a node.
+    Release { id: String },
+    /// Reopen a node.
+    Reopen { id: String },
+    /// Close a node with a resolution.
+    Close {
+        id: String,
+        #[arg(long)]
+        resolution: Resolution,
+    },
+    /// Get a node.
+    Get { id: String },
+    /// Read a node's log.
+    Log { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EdgeCmd {
+    /// Add an edge.
+    Add {
+        graph: String,
+        from: String,
+        to: String,
+    },
+    /// Remove an edge.
+    Remove {
+        graph: String,
+        from: String,
+        to: String,
+    },
+}
+
+/// A node close resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Resolution {
+    Done,
+    Failed,
+    Abandoned,
+}
+
+impl Resolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            Resolution::Done => "done",
+            Resolution::Failed => "failed",
+            Resolution::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The HTTP method for a request. Kept minimal and transport-agnostic so the
+/// command→request mapping is testable without a live server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+impl Method {
+    /// A `POST` is a mutation and carries the actor header.
+    pub fn is_mutation(self) -> bool {
+        matches!(self, Method::Post)
+    }
+}
+
+/// A resolved request: method, path relative to the base URL, and optional body.
+#[derive(Debug, PartialEq)]
+pub struct Request {
+    pub method: Method,
+    pub path: String,
+    pub body: Option<Value>,
+}
+
+/// Values read from the nearest `.cog.config`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FileConfig {
+    pub url: Option<String>,
+    pub actor: Option<String>,
+}
+
+/// Walk up from `start` (like `.git` discovery) and return the nearest
+/// `.cog.config` path, if any.
+pub fn find_config(start: &Path) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        let candidate = d.join(".cog.config");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Find and parse the nearest `.cog.config`. Returns an empty config when none
+/// exists.
+pub fn load_config(start: &Path) -> Result<FileConfig> {
+    match find_config(start) {
+        Some(path) => {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            parse_config(&text).with_context(|| format!("parsing {}", path.display()))
+        }
+        None => Ok(FileConfig::default()),
+    }
+}
+
+/// Parse a `.cog.config`: a single `client` block with `url` and `actor`
+/// string children.
+pub fn parse_config(text: &str) -> Result<FileConfig> {
+    let doc = kdl::KdlDocument::parse(text).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let mut cfg = FileConfig::default();
+    if let Some(client) = doc.get("client") {
+        if let Some(children) = client.children() {
+            cfg.url = children
+                .get_arg("url")
+                .and_then(|v| v.as_string())
+                .map(str::to_owned);
+            cfg.actor = children
+                .get_arg("actor")
+                .and_then(|v| v.as_string())
+                .map(str::to_owned);
+        }
+    }
+    Ok(cfg)
+}
+
+/// Resolve the server URL: flag/env > config > default.
+pub fn resolve_url(flag_or_env: Option<String>, config: &FileConfig) -> String {
+    flag_or_env
+        .or_else(|| config.url.clone())
+        .unwrap_or_else(|| DEFAULT_URL.to_owned())
+}
+
+/// Resolve the actor: flag/env > config > OS user.
+pub fn resolve_actor(flag_or_env: Option<String>, config: &FileConfig) -> String {
+    flag_or_env
+        .or_else(|| config.actor.clone())
+        .or_else(os_user)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn os_user() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve a JSON-input argument: inline JSON, `@path` to read a file, or `-`
+/// to read stdin.
+pub fn resolve_json_input(spec: &str) -> Result<Value> {
+    let text = if spec == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("reading JSON input from stdin")?;
+        s
+    } else if let Some(path) = spec.strip_prefix('@') {
+        fs::read_to_string(path).with_context(|| format!("reading JSON input from {path}"))?
+    } else {
+        spec.to_owned()
+    };
+    serde_json::from_str(&text).context("invalid JSON input")
+}
+
+/// Map a parsed command to its `(method, path, body)`. Resolves any JSON-input
+/// arguments (inline, `@file`, or `-`).
+pub fn build_request(command: &Command) -> Result<Request> {
+    let req = match command {
+        Command::Graph { cmd } => build_graph(cmd)?,
+        Command::Node { cmd } => build_node(cmd)?,
+        Command::Edge { cmd } => build_edge(cmd),
+    };
+    Ok(req)
+}
+
+fn build_graph(cmd: &GraphCmd) -> Result<Request> {
+    let req = match cmd {
+        GraphCmd::Create {
+            name,
+            description,
+            omega,
+        } => {
+            let mut body = json!({
+                "name": name,
+                "description": description.clone().unwrap_or_default(),
+            });
+            if let Some(omega) = omega {
+                body["omega_content"] = resolve_json_input(omega)?;
+            }
+            post("/v1/graph/create", body)
+        }
+        GraphCmd::Edit {
+            id,
+            name,
+            description,
+        } => {
+            let mut body = json!({ "id": id });
+            if let Some(name) = name {
+                body["name"] = json!(name);
+            }
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            post("/v1/graph/edit", body)
+        }
+        GraphCmd::Seal { id } => post("/v1/graph/seal", json!({ "id": id })),
+        GraphCmd::Unseal { id } => post("/v1/graph/unseal", json!({ "id": id })),
+        GraphCmd::List => get("/v1/graphs".to_owned()),
+        GraphCmd::Get { id } => get(format!("/v1/graph/{id}")),
+        GraphCmd::Status { id } => get(format!("/v1/graph/{id}/status")),
+        GraphCmd::Ready { id } => get(format!("/v1/graph/{id}/ready")),
+        GraphCmd::Islands { id } => get(format!("/v1/graph/{id}/islands")),
+        GraphCmd::Nodes {
+            id,
+            include_tombstoned,
+        } => {
+            let path = if *include_tombstoned {
+                format!("/v1/graph/{id}/nodes?include_tombstoned=true")
+            } else {
+                format!("/v1/graph/{id}/nodes")
+            };
+            get(path)
+        }
+        GraphCmd::Edges { id } => get(format!("/v1/graph/{id}/edges")),
+        GraphCmd::Log { id } => get(format!("/v1/graph/{id}/log")),
+    };
+    Ok(req)
+}
+
+fn build_node(cmd: &NodeCmd) -> Result<Request> {
+    let req = match cmd {
+        NodeCmd::Add { graph, content } => post(
+            "/v1/node/add",
+            json!({ "graph": graph, "content": resolve_json_input(content)? }),
+        ),
+        NodeCmd::Edit { id, content } => post(
+            "/v1/node/edit",
+            json!({ "node": id, "content": resolve_json_input(content)? }),
+        ),
+        NodeCmd::Remove { id } => post("/v1/node/remove", json!({ "node": id })),
+        NodeCmd::Claim { id } => post("/v1/node/claim", json!({ "node": id })),
+        NodeCmd::Release { id } => post("/v1/node/release", json!({ "node": id })),
+        NodeCmd::Reopen { id } => post("/v1/node/reopen", json!({ "node": id })),
+        NodeCmd::Close { id, resolution } => post(
+            "/v1/node/close",
+            json!({ "node": id, "resolution": resolution.as_str() }),
+        ),
+        NodeCmd::Get { id } => get(format!("/v1/node/{id}")),
+        NodeCmd::Log { id } => get(format!("/v1/node/{id}/log")),
+    };
+    Ok(req)
+}
+
+fn build_edge(cmd: &EdgeCmd) -> Request {
+    match cmd {
+        EdgeCmd::Add { graph, from, to } => post(
+            "/v1/edge/add",
+            json!({ "graph": graph, "from": from, "to": to }),
+        ),
+        EdgeCmd::Remove { graph, from, to } => post(
+            "/v1/edge/remove",
+            json!({ "graph": graph, "from": from, "to": to }),
+        ),
+    }
+}
+
+fn get(path: String) -> Request {
+    Request {
+        method: Method::Get,
+        path,
+        body: None,
+    }
+}
+
+fn post(path: &str, body: Value) -> Request {
+    Request {
+        method: Method::Post,
+        path: path.to_owned(),
+        body: Some(body),
+    }
+}
+
+/// Parse arguments, resolve config, make one request, render the response.
+/// Returns the process exit code.
+pub fn run() -> i32 {
+    let cli = Cli::parse();
+    match execute(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cog: {e:#}");
+            1
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<i32> {
+    let cwd = std::env::current_dir().context("resolving current directory")?;
+    let config = load_config(&cwd)?;
+    let url = resolve_url(cli.server, &config);
+    let actor = resolve_actor(cli.actor, &config);
+
+    let req = build_request(&cli.command)?;
+    let full = format!("{}{}", url.trim_end_matches('/'), req.path);
+
+    let client = reqwest::blocking::Client::new();
+    let builder = match req.method {
+        Method::Get => client.get(&full),
+        Method::Post => client
+            .post(&full)
+            .header("X-Cog-Actor", &actor)
+            .json(&req.body.unwrap_or_else(|| json!({}))),
+    };
+
+    let resp = match builder.send() {
+        Ok(resp) => resp,
+        Err(_) => {
+            eprintln!("no cog server at {url}");
+            return Ok(1);
+        }
+    };
+
+    let status = resp.status();
+    let text = resp.text().context("reading response body")?;
+    if status.is_success() {
+        println!("{text}");
+        Ok(0)
+    } else {
+        eprintln!("{text}");
+        Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    // ---- nearest .cog.config lookup + precedence ----
+
+    #[test]
+    fn find_config_walks_up() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join(".cog.config");
+        fs::write(&cfg, "client { url \"http://x\" }").unwrap();
+        let deep = root.path().join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+
+        let found = find_config(&deep).unwrap();
+        assert_eq!(found, cfg);
+    }
+
+    #[test]
+    fn find_config_none_when_absent() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(find_config(root.path()).is_none());
+    }
+
+    #[test]
+    fn parse_config_reads_client_block() {
+        let cfg = parse_config("client {\n  actor \"scott\"\n  url \"http://h:1\"\n}").unwrap();
+        assert_eq!(cfg.actor.as_deref(), Some("scott"));
+        assert_eq!(cfg.url.as_deref(), Some("http://h:1"));
+    }
+
+    #[test]
+    fn parse_config_empty_without_client() {
+        assert_eq!(parse_config("").unwrap(), FileConfig::default());
+    }
+
+    #[test]
+    fn url_precedence_flag_over_config() {
+        let cfg = FileConfig {
+            url: Some("http://config".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_url(Some("http://flag".into()), &cfg),
+            "http://flag"
+        );
+    }
+
+    #[test]
+    fn url_falls_back_to_config_then_default() {
+        let cfg = FileConfig {
+            url: Some("http://config".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_url(None, &cfg), "http://config");
+        assert_eq!(resolve_url(None, &FileConfig::default()), DEFAULT_URL);
+    }
+
+    #[test]
+    fn actor_precedence_flag_over_config() {
+        let cfg = FileConfig {
+            actor: Some("cfg".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_actor(Some("flag".into()), &cfg), "flag");
+        assert_eq!(resolve_actor(None, &cfg), "cfg");
+    }
+
+    // ---- JSON-input resolution ----
+
+    #[test]
+    fn json_input_inline() {
+        let v = resolve_json_input("{\"a\":1}").unwrap();
+        assert_eq!(v, json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn json_input_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        let mut f = fs::File::create(&path).unwrap();
+        write!(f, "{{\"k\":\"v\"}}").unwrap();
+        let v = resolve_json_input(&format!("@{}", path.display())).unwrap();
+        assert_eq!(v, json!({ "k": "v" }));
+    }
+
+    #[test]
+    fn json_input_invalid_errors() {
+        assert!(resolve_json_input("not json").is_err());
+    }
+
+    // ---- command → (method, path, body) mapping ----
+
+    fn req_of(args: &[&str]) -> Request {
+        let cli = Cli::try_parse_from(args).unwrap();
+        build_request(&cli.command).unwrap()
+    }
+
+    #[test]
+    fn maps_graph_create() {
+        let r = req_of(&["cog", "graph", "create", "plan", "--omega", "{\"t\":1}"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/graph/create");
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "name": "plan", "description": "", "omega_content": { "t": 1 } })
+        );
+    }
+
+    #[test]
+    fn maps_graph_list_and_get() {
+        let list = req_of(&["cog", "graph", "list"]);
+        assert_eq!(list.method, Method::Get);
+        assert_eq!(list.path, "/v1/graphs");
+        assert_eq!(list.body, None);
+
+        let get = req_of(&["cog", "graph", "get", "g1"]);
+        assert_eq!(get.path, "/v1/graph/g1");
+    }
+
+    #[test]
+    fn maps_graph_nodes_include_tombstoned() {
+        let plain = req_of(&["cog", "graph", "nodes", "g1"]);
+        assert_eq!(plain.path, "/v1/graph/g1/nodes");
+        let all = req_of(&["cog", "graph", "nodes", "g1", "--include-tombstoned"]);
+        assert_eq!(all.path, "/v1/graph/g1/nodes?include_tombstoned=true");
+    }
+
+    #[test]
+    fn maps_node_add() {
+        let r = req_of(&["cog", "node", "add", "g1", "--content", "{\"x\":true}"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/add");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1", "content": { "x": true } }));
+    }
+
+    #[test]
+    fn maps_node_close() {
+        let r = req_of(&["cog", "node", "close", "n1", "--resolution", "done"]);
+        assert_eq!(r.path, "/v1/node/close");
+        assert_eq!(r.body.unwrap(), json!({ "node": "n1", "resolution": "done" }));
+    }
+
+    #[test]
+    fn maps_node_reads() {
+        assert_eq!(req_of(&["cog", "node", "get", "n1"]).path, "/v1/node/n1");
+        assert_eq!(req_of(&["cog", "node", "log", "n1"]).path, "/v1/node/n1/log");
+    }
+
+    #[test]
+    fn maps_edge_add() {
+        let r = req_of(&["cog", "edge", "add", "g1", "a", "b"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/edge/add");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1", "from": "a", "to": "b" }));
+    }
+
+    #[test]
+    fn mutations_carry_actor_reads_do_not() {
+        assert!(req_of(&["cog", "node", "remove", "n1"]).method.is_mutation());
+        assert!(!req_of(&["cog", "graph", "list"]).method.is_mutation());
+    }
+}

@@ -1,0 +1,189 @@
+//! Integration tests: drive the router over real HTTP against an in-memory store.
+//!
+//! Each test spawns a fresh server on an ephemeral port in a background thread
+//! (its own tokio runtime) and hits it with a blocking reqwest client.
+
+use std::sync::{Arc, Mutex};
+
+use cog_store::Store;
+use reqwest::blocking::Client;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+/// Start a server over a fresh in-memory store; return its base URL.
+fn spawn_server() -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let state = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            cog_server::serve(listener, state).await.unwrap();
+        });
+    });
+    format!("http://{}", rx.recv().unwrap())
+}
+
+/// POST a mutation with the given actor header and JSON body.
+fn post(client: &Client, base: &str, path: &str, actor: &str, body: Value) -> reqwest::blocking::Response {
+    client
+        .post(format!("{base}{path}"))
+        .header("X-Cog-Actor", actor)
+        .json(&body)
+        .send()
+        .unwrap()
+}
+
+/// Assert an error response has the given status and `error.code`.
+fn assert_error(resp: reqwest::blocking::Response, status: StatusCode, code: &str) {
+    assert_eq!(resp.status(), status, "unexpected status");
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["error"]["code"], code, "unexpected error code");
+}
+
+#[test]
+fn health_reports_ok() {
+    let base = spawn_server();
+    let resp = Client::new().get(format!("{base}/v1/health")).send().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["status"], "ok");
+    assert!(body["version"].is_string());
+}
+
+#[test]
+fn graph_create_returns_graph_with_id() {
+    let base = spawn_server();
+    let client = Client::new();
+    let resp = post(
+        &client,
+        &base,
+        "/v1/graph/create",
+        "tester",
+        json!({"name": "g", "description": "d"}),
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let graph: Value = resp.json().unwrap();
+    assert!(graph["id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(graph["omega"].as_str().is_some());
+    assert_eq!(graph["sealed"], false);
+}
+
+#[test]
+fn mutation_without_actor_is_rejected() {
+    let base = spawn_server();
+    let resp = Client::new()
+        .post(format!("{base}/v1/graph/create"))
+        .json(&json!({"name": "g", "description": "d"}))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
+}
+
+#[test]
+fn unknown_graph_is_not_found() {
+    let base = spawn_server();
+    let resp = Client::new()
+        .get(format!("{base}/v1/graph/nope"))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[test]
+fn full_flow_create_add_edge_claim_close() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"task": 1}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    // Node depends on omega: it is the ready frontier while open.
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": nid, "to": omega}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let ready: Vec<String> = client
+        .get(format!("{base}/v1/graph/{gid}/ready"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(ready.contains(&nid), "open node should be ready");
+
+    let resp = post(&client, &base, "/v1/node/claim", "a", json!({"node": nid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post(&client, &base, "/v1/node/close", "a", json!({"node": nid, "resolution": "done"}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The node is now closed; omega becomes the frontier.
+    let node: Value = client.get(format!("{base}/v1/node/{nid}")).send().unwrap().json().unwrap();
+    assert_eq!(node["status"], "done");
+
+    let ready: Vec<String> = client
+        .get(format!("{base}/v1/graph/{gid}/ready"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(ready.contains(&omega), "omega should be ready once its predecessor closes");
+
+    let state: Value = client.get(format!("{base}/v1/graph/{gid}/status")).send().unwrap().json().unwrap();
+    assert!(state["status"].is_string());
+    assert_eq!(state["sealed"], false);
+}
+
+#[test]
+fn double_claim_conflicts() {
+    let base = spawn_server();
+    let client = Client::new();
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap();
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    let first = post(&client, &base, "/v1/node/claim", "a", json!({"node": nid}));
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = post(&client, &base, "/v1/node/claim", "b", json!({"node": nid}));
+    assert_error(second, StatusCode::CONFLICT, "conflict");
+}
+
+#[test]
+fn cycle_is_unprocessable() {
+    let base = spawn_server();
+    let client = Client::new();
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let a: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"n": "a"}}))
+        .json()
+        .unwrap();
+    let b: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"n": "b"}}))
+        .json()
+        .unwrap();
+    let a = a["id"].as_str().unwrap().to_string();
+    let b = b["id"].as_str().unwrap().to_string();
+
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": a, "to": b}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": b, "to": a}));
+    assert_error(resp, StatusCode::UNPROCESSABLE_ENTITY, "cycle");
+}

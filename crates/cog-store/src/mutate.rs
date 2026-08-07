@@ -60,19 +60,21 @@ impl Store {
         })
     }
 
-    /// Edit a graph's name and description.
+    /// Edit a graph's name and/or description. `None` leaves a field unchanged, so
+    /// a partial edit is possible.
     pub fn edit_graph(
         &mut self,
         actor: &str,
         graph: &HashId,
-        name: &str,
-        description: &str,
+        name: Option<&str>,
+        description: Option<&str>,
     ) -> Result<()> {
         let at = now_ns();
         let tx = self.write_tx()?;
         ensure_not_sealed(&tx, graph.as_str())?;
         tx.execute(
-            "UPDATE graphs SET name = ?2, description = ?3 WHERE id = ?1",
+            "UPDATE graphs SET name = COALESCE(?2, name), description = COALESCE(?3, description)
+             WHERE id = ?1",
             params![graph.as_str(), name, description],
         )?;
         append_log(&tx, "graph", graph.as_str(), at, "graph_edited", &json!({"actor": actor}))?;

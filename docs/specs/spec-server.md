@@ -1,6 +1,6 @@
 # spec-server — cogd HTTP server
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 `cogd`, the server that owns `cog-store` and exposes it over a loopback HTTP API.
@@ -83,7 +83,7 @@ object; the rest return `{"ok":true}`.
 | endpoint | body | response |
 | --- | --- | --- |
 | `graph/create` | `{name, description, omega_content?}` | `Graph` |
-| `graph/edit` | `{id, name, description}` | `{ok}` |
+| `graph/edit` | `{id, name?, description?}` (each optional; a partial edit) | `{ok}` |
 | `graph/seal` / `graph/unseal` | `{id}` | `{ok}` |
 | `node/add` | `{graph, content}` | `Node` |
 | `node/edit` | `{node, content}` | `{ok}` |
@@ -132,3 +132,6 @@ None — request handling is stateless; all state lives in `cog-store`.
 
 - 2026-08-06 — DRAFT — initial draft. Realizes ADR-0006; depends on the
   spec-storage revision adding `list_graphs` / `list_nodes`.
+- 2026-08-06 — ACTIVE — implemented as the `cog-server` crate (`cogd`, axum).
+  `graph/edit` accepts a partial body (`name`/`description` optional) — the store's
+  `edit_graph` now leaves a `None` field unchanged.

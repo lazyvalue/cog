@@ -1,0 +1,393 @@
+//! `cogd` HTTP server. See docs/specs/spec-server.md.
+//!
+//! One [`cog_store::Store`] sits behind a mutex and is exposed as an
+//! RPC-over-HTTP API under `/v1`: mutations are `POST /v1/{noun}/{verb}` with a
+//! JSON body, reads are `GET`. The mutating actor arrives in `X-Cog-Actor`.
+//! Errors use a single envelope; the store's `Error` variants map to the codes
+//! and statuses in spec-server.
+//!
+//! Concurrency: the store is `Arc<Mutex<Store>>`. Handlers lock it, run the one
+//! blocking rusqlite call, and drop the guard before building the response — the
+//! guard never spans an `.await`. `cogd` serves on a multi-thread runtime, so a
+//! request that waits on the store lock parks its worker thread only briefly.
+
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use cog_core::{HashId, Status};
+use cog_store::{Error, Store};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+/// The shared store handle every handler locks.
+pub type SharedStore = Arc<Mutex<Store>>;
+
+type ApiResult = Result<Response, ApiError>;
+
+/// Build the router over a shared store. Kept separate from serving so tests can
+/// drive it without opening a database on disk.
+pub fn build_app(state: SharedStore) -> Router {
+    Router::new()
+        // Mutations.
+        .route("/v1/graph/create", post(graph_create))
+        .route("/v1/graph/edit", post(graph_edit))
+        .route("/v1/graph/seal", post(graph_seal))
+        .route("/v1/graph/unseal", post(graph_unseal))
+        .route("/v1/node/add", post(node_add))
+        .route("/v1/node/edit", post(node_edit))
+        .route("/v1/node/remove", post(node_remove))
+        .route("/v1/node/claim", post(node_claim))
+        .route("/v1/node/release", post(node_release))
+        .route("/v1/node/reopen", post(node_reopen))
+        .route("/v1/node/close", post(node_close))
+        .route("/v1/edge/add", post(edge_add))
+        .route("/v1/edge/remove", post(edge_remove))
+        // Reads.
+        .route("/v1/graphs", get(graphs))
+        .route("/v1/graph/:id", get(graph_get))
+        .route("/v1/graph/:id/status", get(graph_status))
+        .route("/v1/graph/:id/ready", get(graph_ready))
+        .route("/v1/graph/:id/islands", get(graph_islands))
+        .route("/v1/graph/:id/nodes", get(graph_nodes))
+        .route("/v1/graph/:id/edges", get(graph_edges))
+        .route("/v1/graph/:id/log", get(graph_log))
+        .route("/v1/node/:id", get(node_get))
+        .route("/v1/node/:id/log", get(node_log))
+        .route("/v1/health", get(health))
+        // A panicking handler becomes a 500 instead of dropping the connection.
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        .with_state(state)
+}
+
+/// Serve the API on `listener` until the process is killed.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: SharedStore,
+) -> std::io::Result<()> {
+    axum::serve(listener, build_app(state)).await
+}
+
+// --- Error envelope -------------------------------------------------------
+
+/// Anything a handler can fail with. Rendered as `{"error":{"code","message"}}`
+/// with the status from spec-server's map.
+enum ApiError {
+    /// A store operation failed; the variant selects the code and status.
+    Store(Error),
+    /// The request body was missing or could not be deserialized.
+    BadRequest(String),
+    /// A mutation arrived without a usable `X-Cog-Actor` header.
+    ActorRequired,
+}
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        ApiError::Store(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
+            ApiError::ActorRequired => (
+                StatusCode::BAD_REQUEST,
+                "actor_required",
+                "the X-Cog-Actor header is required on mutations".to_string(),
+            ),
+            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
+            ApiError::Store(e) => {
+                let status = match e {
+                    Error::NotFound(_) => StatusCode::NOT_FOUND,
+                    Error::Conflict(_) | Error::Sealed | Error::ClaimedRemoval => {
+                        StatusCode::CONFLICT
+                    }
+                    Error::Cycle | Error::CrossGraph => StatusCode::UNPROCESSABLE_ENTITY,
+                    Error::IdExhausted | Error::Sqlite(_) | Error::Json(_) => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                };
+                (status, store_code(&e), e.to_string())
+            }
+        };
+        let body = Json(json!({"error": {"code": code, "message": message}}));
+        (status, body).into_response()
+    }
+}
+
+/// The snake_case code for each store `Error` variant.
+fn store_code(e: &Error) -> &'static str {
+    match e {
+        Error::Sqlite(_) => "sqlite",
+        Error::Json(_) => "json",
+        Error::NotFound(_) => "not_found",
+        Error::Conflict(_) => "conflict",
+        Error::Cycle => "cycle",
+        Error::Sealed => "sealed",
+        Error::ClaimedRemoval => "claimed_removal",
+        Error::CrossGraph => "cross_graph",
+        Error::IdExhausted => "id_exhausted",
+    }
+}
+
+// --- Helpers --------------------------------------------------------------
+
+/// The mutating actor, or [`ApiError::ActorRequired`] when the header is absent
+/// or empty.
+fn actor(headers: &HeaderMap) -> Result<String, ApiError> {
+    let value = headers.get("x-cog-actor").ok_or(ApiError::ActorRequired)?;
+    let actor = value.to_str().map_err(|_| ApiError::ActorRequired)?;
+    if actor.is_empty() {
+        return Err(ApiError::ActorRequired);
+    }
+    Ok(actor.to_string())
+}
+
+/// Deserialize a request body, mapping any failure to `bad_request`.
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+/// Lock the store. If a prior handler panicked mid-operation the mutex is
+/// poisoned; recover the guard rather than propagating the panic, so one bad
+/// request cannot brick every later one. The panicking request itself is turned
+/// into a 500 by the catch-panic layer.
+fn lock(state: &SharedStore) -> std::sync::MutexGuard<'_, Store> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The bare `{"ok":true}` body the non-creating mutations return.
+fn ok() -> Response {
+    Json(json!({"ok": true})).into_response()
+}
+
+// --- Request bodies -------------------------------------------------------
+
+#[derive(Deserialize)]
+struct GraphCreate {
+    name: String,
+    description: String,
+    #[serde(default)]
+    omega_content: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct GraphEdit {
+    id: HashId,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GraphRef {
+    id: HashId,
+}
+
+#[derive(Deserialize)]
+struct NodeAdd {
+    graph: HashId,
+    content: Value,
+}
+
+#[derive(Deserialize)]
+struct NodeEdit {
+    node: HashId,
+    content: Value,
+}
+
+#[derive(Deserialize)]
+struct NodeRef {
+    node: HashId,
+}
+
+#[derive(Deserialize)]
+struct NodeClose {
+    node: HashId,
+    resolution: Status,
+}
+
+#[derive(Deserialize)]
+struct EdgeRef {
+    graph: HashId,
+    from: HashId,
+    to: HashId,
+}
+
+#[derive(Deserialize, Default)]
+struct NodesQuery {
+    #[serde(default)]
+    include_tombstoned: bool,
+}
+
+// --- Mutations ------------------------------------------------------------
+
+async fn graph_create(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphCreate = parse(&body)?;
+    let graph = lock(&state).create_graph(
+        &actor,
+        &req.name,
+        &req.description,
+        req.omega_content.as_ref(),
+    )?;
+    Ok(Json(graph).into_response())
+}
+
+async fn graph_edit(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphEdit = parse(&body)?;
+    lock(&state).edit_graph(&actor, &req.id, req.name.as_deref(), req.description.as_deref())?;
+    Ok(ok())
+}
+
+async fn graph_seal(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRef = parse(&body)?;
+    lock(&state).seal(&actor, &req.id)?;
+    Ok(ok())
+}
+
+async fn graph_unseal(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRef = parse(&body)?;
+    lock(&state).unseal(&actor, &req.id)?;
+    Ok(ok())
+}
+
+async fn node_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeAdd = parse(&body)?;
+    let node = lock(&state).add_node(&actor, &req.graph, &req.content)?;
+    Ok(Json(node).into_response())
+}
+
+async fn node_edit(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeEdit = parse(&body)?;
+    lock(&state).edit_content(&actor, &req.node, &req.content)?;
+    Ok(ok())
+}
+
+async fn node_remove(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeRef = parse(&body)?;
+    lock(&state).tombstone_node(&actor, &req.node)?;
+    Ok(ok())
+}
+
+async fn node_claim(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeRef = parse(&body)?;
+    lock(&state).claim(&actor, &req.node)?;
+    Ok(ok())
+}
+
+async fn node_release(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeRef = parse(&body)?;
+    lock(&state).release(&actor, &req.node)?;
+    Ok(ok())
+}
+
+async fn node_reopen(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeRef = parse(&body)?;
+    lock(&state).reopen(&actor, &req.node)?;
+    Ok(ok())
+}
+
+async fn node_close(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeClose = parse(&body)?;
+    lock(&state).close(&actor, &req.node, req.resolution)?;
+    Ok(ok())
+}
+
+async fn edge_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: EdgeRef = parse(&body)?;
+    lock(&state).add_edge(&actor, &req.graph, &req.from, &req.to)?;
+    Ok(ok())
+}
+
+async fn edge_remove(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: EdgeRef = parse(&body)?;
+    lock(&state).tombstone_edge(&actor, &req.graph, &req.from, &req.to)?;
+    Ok(ok())
+}
+
+// --- Reads ----------------------------------------------------------------
+
+async fn graphs(State(state): State<SharedStore>) -> ApiResult {
+    let graphs = lock(&state).list_graphs()?;
+    Ok(Json(graphs).into_response())
+}
+
+async fn graph_get(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let graph = lock(&state)
+        .get_graph(&HashId::from_stored(id))?
+        .ok_or(Error::NotFound("graph"))?;
+    Ok(Json(graph).into_response())
+}
+
+async fn graph_status(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let state_ = lock(&state)
+        .graph_state(&HashId::from_stored(id))?
+        .ok_or(Error::NotFound("graph"))?;
+    Ok(Json(state_).into_response())
+}
+
+async fn graph_ready(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let ready = lock(&state).ready_set(&HashId::from_stored(id))?;
+    Ok(Json(ready).into_response())
+}
+
+async fn graph_islands(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let islands = lock(&state).islands(&HashId::from_stored(id))?;
+    Ok(Json(islands).into_response())
+}
+
+async fn graph_nodes(
+    State(state): State<SharedStore>,
+    Path(id): Path<String>,
+    Query(q): Query<NodesQuery>,
+) -> ApiResult {
+    let nodes = lock(&state).list_nodes(&HashId::from_stored(id), q.include_tombstoned)?;
+    Ok(Json(nodes).into_response())
+}
+
+async fn graph_edges(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let edges = lock(&state).list_edges(&HashId::from_stored(id))?;
+    Ok(Json(edges).into_response())
+}
+
+async fn graph_log(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let log = lock(&state).graph_log(&HashId::from_stored(id))?;
+    Ok(Json(log).into_response())
+}
+
+async fn node_get(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let node = lock(&state)
+        .get_node(&HashId::from_stored(id))?
+        .ok_or(Error::NotFound("node"))?;
+    Ok(Json(node).into_response())
+}
+
+async fn node_log(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+    let log = lock(&state).node_log(&HashId::from_stored(id))?;
+    Ok(Json(log).into_response())
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+}

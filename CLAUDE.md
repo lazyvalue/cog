@@ -23,12 +23,12 @@ The graph substrate is specified in
 ## Stack
 
 - Rust workspace: `cog-core` (types + id derivation), `cog-store` (SQLite
-  persistence + SQL-view derivation, [spec-storage](docs/specs/spec-storage.md)
-  ACTIVE), plus the scaffold `cog-cli` (to be reworked into the client).
+  persistence + SQL-view derivation, [spec-storage](docs/specs/spec-storage.md)),
+  `cog-server` (`cogd` binary), `cog-cli` (`cog` client binary). All specs ACTIVE.
 - Client/server ([ADR-0006](docs/decisions/0006-client-server-over-http.md)):
   `cogd` owns `cog-store` behind a loopback HTTP API on port 7666
-  ([spec-server](docs/specs/spec-server.md) DRAFT); `cog` is the client
-  ([spec-cli](docs/specs/spec-cli.md), not yet written). Neither binary is built.
+  ([spec-server](docs/specs/spec-server.md)); `cog` is the client
+  ([spec-cli](docs/specs/spec-cli.md)). Run `cogd`, then `cog <noun> <verb>`.
 - Client output is JSON on stdout. Input via args, sometimes JSON (files, stdin).
 
 ## Workflow (docs & specs)

@@ -205,6 +205,22 @@ fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
 }
 
 #[test]
+fn graph_edit_is_partial() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "orig", "origdesc", None).unwrap();
+
+    s.edit_graph(ACTOR, &g.id, Some("renamed"), None).unwrap();
+    let got = s.get_graph(&g.id).unwrap().unwrap();
+    assert_eq!(got.name, "renamed");
+    assert_eq!(got.description, "origdesc", "None must leave description unchanged");
+
+    s.edit_graph(ACTOR, &g.id, None, Some("newdesc")).unwrap();
+    let got = s.get_graph(&g.id).unwrap().unwrap();
+    assert_eq!(got.name, "renamed", "None must leave name unchanged");
+    assert_eq!(got.description, "newdesc");
+}
+
+#[test]
 fn discovery_reads_list_graphs_and_nodes() {
     let mut s = store();
     let g1 = s.create_graph(ACTOR, "one", "", None).unwrap();
