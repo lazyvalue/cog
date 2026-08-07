@@ -108,6 +108,38 @@ impl Store {
         Ok(())
     }
 
+    /// Mark a graph as a prototype (clonable). Exempt from the sealed guard, so a
+    /// sealed graph can be made a prototype (spec-prototypes).
+    pub fn mark_prototype(&mut self, actor: &str, graph: &HashId) -> Result<()> {
+        self.set_prototype(actor, graph, true, "prototype")
+    }
+
+    /// Clear a graph's prototype flag. Exempt from the sealed guard.
+    pub fn unmark_prototype(&mut self, actor: &str, graph: &HashId) -> Result<()> {
+        self.set_prototype(actor, graph, false, "unprototype")
+    }
+
+    fn set_prototype(
+        &mut self,
+        actor: &str,
+        graph: &HashId,
+        prototype: bool,
+        kind: &str,
+    ) -> Result<()> {
+        let at = now_ns();
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE graphs SET prototype = ?2 WHERE id = ?1",
+            params![graph.as_str(), prototype as i64],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound("graph"));
+        }
+        append_log(&tx, "graph", graph.as_str(), at, kind, &json!({"actor": actor}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Add a node to a graph. Starts `open`.
     pub fn add_node(&mut self, actor: &str, graph: &HashId, content: &Value) -> Result<Node> {
         let at = now_ns();

@@ -187,6 +187,32 @@ fn sealing_blocks_mutation_but_allows_unseal() {
 }
 
 #[test]
+fn mark_and_unmark_toggle_the_prototype_flag() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    s.mark_prototype(ACTOR, &g.id).unwrap();
+    assert!(s.get_graph(&g.id).unwrap().unwrap().prototype);
+
+    s.unmark_prototype(ACTOR, &g.id).unwrap();
+    assert!(!s.get_graph(&g.id).unwrap().unwrap().prototype);
+}
+
+#[test]
+fn marking_prototype_is_exempt_from_the_sealed_guard() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    s.seal(ACTOR, &g.id).unwrap();
+    // Marking a sealed graph as a prototype succeeds (spec-prototypes).
+    s.mark_prototype(ACTOR, &g.id).unwrap();
+
+    let got = s.get_graph(&g.id).unwrap().unwrap();
+    assert!(got.sealed);
+    assert!(got.prototype);
+}
+
+#[test]
 fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
