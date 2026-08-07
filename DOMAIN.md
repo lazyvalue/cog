@@ -65,9 +65,14 @@ operator and orthogonal to the derived status.
 _Avoid_: frozen, locked, archived
 
 **Prototype**:
-A parameterized, repeatable definition that instantiates into a graph. Deferred
-to a later spec.
+A graph marked as a reusable workflow. Only a prototype can be cloned into other
+graphs to seed them. The marker is an operator-set flag, orthogonal to sealed.
 _Avoid_: template, formula, blueprint
+
+**Clone**:
+Copy a source graph's nodes — all but its omega — and the edges among them into a
+target graph as fresh nodes, to be wired in.
+_Avoid_: instantiate, import, fork, duplicate
 
 **Actor**:
 The identity attributed to a mutation — its creator and the author of its log

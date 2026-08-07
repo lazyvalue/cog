@@ -93,6 +93,9 @@ maps to the `spec-server` route noted.
 | `cog node get <id>` | `GET /node/{id}` |
 | `cog node log <id>` | `GET /node/{id}/log` |
 
+Proposed (see [spec-prototypes](spec-prototypes.md)): `cog graph prototype|unprototype <id>`,
+`cog graph clone <source> <target>`, and `cog graph list --prototypes`.
+
 ## Constraints
 
 - Thin: parse arguments, resolve config, make one request, render the response.

@@ -102,7 +102,8 @@ Stored base facts, owned by the graph store (SQLite; schema deferred):
   (an inhabitant plus its type), `log`.
 - **Edge** — `from`, `to`.
 - **Graph** — `id`, `name`, `description`, its nodes and edges, the omega node id,
-  a `sealed` flag, `log`.
+  a `sealed` flag, `log`. A graph may also carry a `prototype` marker (proposed —
+  see [spec-prototypes](spec-prototypes.md)).
 - **Log entry** (node and graph logs share the shape) — `seq` (monotonic integer
   per log, the authoritative order), `at` (server-assigned wall-clock timestamp),
   `kind` (short event tag), `data` (arbitrary JSON). Ordering is by `seq`, not

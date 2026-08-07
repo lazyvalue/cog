@@ -76,7 +76,8 @@ Encodings: JSON → `TEXT`; timestamps → `INTEGER` unix nanoseconds; booleans 
 **Base-fact tables**
 
 - `graphs(id PK, name, description, omega_node_id, sealed, created_at)` — `sealed`
-  is a base fact (operator lock), not derived.
+  is a base fact (operator lock), not derived. Gains a `prototype` boolean and a
+  `clone` mutation (proposed — see [spec-prototypes](spec-prototypes.md)).
 - `nodes(id PK, graph_id → graphs, content, status → statuses, tombstoned,
   created_at)` — `content` is opaque JSON, `TEXT` with `CHECK(json_valid(content))`.
 - `edges(graph_id → graphs, from_id, to_id, tombstoned, PRIMARY KEY(graph_id,

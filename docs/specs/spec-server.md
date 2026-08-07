@@ -111,6 +111,10 @@ object; the rest return `{"ok":true}`.
 `/graphs` and `/graph/{id}/nodes` require the `list_graphs` / `list_nodes` store
 reads added in the spec-storage revision of this date.
 
+Proposed (see [spec-prototypes](spec-prototypes.md)): `POST /v1/graph/prototype`,
+`/v1/graph/unprototype`, `/v1/graph/clone`, and a `?prototype=true` filter on
+`GET /v1/graphs`.
+
 Message surface: None.
 
 ## State Machine
