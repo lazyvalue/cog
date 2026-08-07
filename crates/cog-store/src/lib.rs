@@ -10,15 +10,16 @@ use std::path::Path;
 use cog_core::Status;
 use rusqlite::{params, Connection};
 
+mod alloc;
+mod mutate;
+mod read;
+
 /// Ordered, forward-only schema migrations. Index `i` migrates `user_version`
 /// from `i` to `i+1`.
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
 
 /// A handle to an open cog database.
 pub struct Store {
-    // Read by the schema tests; the mutation and read methods that consume it in
-    // non-test builds land in the next unit.
-    #[allow(dead_code)]
     conn: Connection,
 }
 
@@ -39,6 +40,16 @@ impl Store {
         migrate(&mut conn)?;
         seed_statuses(&mut conn)?;
         Ok(Store { conn })
+    }
+
+    /// Begin a write transaction with `BEGIN IMMEDIATE` so the write lock is taken
+    /// up front. A mutation reads before it writes, and a DEFERRED transaction
+    /// would fail to upgrade under concurrent WAL writers instead of waiting on
+    /// `busy_timeout` (spec-storage: a blocked writer waits, not errors).
+    pub(crate) fn write_tx(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
     }
 }
 
@@ -91,6 +102,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
+    /// A referenced entity does not exist (the `&str` names its kind).
+    NotFound(&'static str),
+    /// A precondition failed (e.g. a compare-and-swap lost, or an invalid input).
+    Conflict(&'static str),
+    /// Adding the edge would create a cycle.
+    Cycle,
+    /// The graph is sealed and rejects mutation.
+    Sealed,
+    /// A claimed node cannot be removed until released or closed.
+    ClaimedRemoval,
+    /// An edge's endpoints are not in the named graph.
+    CrossGraph,
+    /// No unused id was found within the nonce/length search.
+    IdExhausted,
 }
 
 impl std::fmt::Display for Error {
@@ -98,6 +123,13 @@ impl std::fmt::Display for Error {
         match self {
             Error::Sqlite(e) => write!(f, "sqlite: {e}"),
             Error::Json(e) => write!(f, "json: {e}"),
+            Error::NotFound(kind) => write!(f, "not found: {kind}"),
+            Error::Conflict(why) => write!(f, "conflict: {why}"),
+            Error::Cycle => write!(f, "edge would create a cycle"),
+            Error::Sealed => write!(f, "graph is sealed"),
+            Error::ClaimedRemoval => write!(f, "a claimed node cannot be removed"),
+            Error::CrossGraph => write!(f, "edge endpoints are in another graph"),
+            Error::IdExhausted => write!(f, "could not allocate a unique id"),
         }
     }
 }
@@ -107,6 +139,7 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) => Some(e),
             Error::Json(e) => Some(e),
+            _ => None,
         }
     }
 }

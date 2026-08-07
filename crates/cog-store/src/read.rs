@@ -1,0 +1,190 @@
+//! Reads. Base-fact reads are plain selects; derived reads select from the
+//! recursive-CTE views (ADR-0005). Nothing here caches or stores derivation.
+
+use cog_core::{Edge, Graph, GraphState, GraphStatus, HashId, Islands, LogEntry, Node, Status};
+use rusqlite::{params, OptionalExtension};
+
+use crate::{Error, Result, Store};
+
+impl Store {
+    /// A graph's base facts, or `None` if it does not exist.
+    pub fn get_graph(&self, id: &HashId) -> Result<Option<Graph>> {
+        let g = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, omega_node_id, sealed FROM graphs WHERE id = ?1",
+                params![id.as_str()],
+                |r| {
+                    Ok(Graph {
+                        id: HashId::from_stored(r.get::<_, String>(0)?),
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        omega: HashId::from_stored(r.get::<_, String>(3)?),
+                        sealed: r.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(g)
+    }
+
+    /// A node's base facts, or `None` if it does not exist. Returns tombstoned
+    /// nodes too — the caller asked for it by id.
+    pub fn get_node(&self, id: &HashId) -> Result<Option<Node>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, content, status FROM nodes WHERE id = ?1",
+                params![id.as_str()],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let content: String = r.get(1)?;
+                    let status: String = r.get(2)?;
+                    Ok((id, content, status))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((id, content, status)) => Ok(Some(Node {
+                id: HashId::from_stored(id),
+                content: serde_json::from_str(&content)?,
+                status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+            })),
+        }
+    }
+
+    /// Active (non-tombstoned) edges of a graph.
+    pub fn list_edges(&self, graph: &HashId) -> Result<Vec<Edge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_id, to_id FROM edges WHERE graph_id = ?1 AND tombstoned = 0",
+        )?;
+        let rows = stmt.query_map(params![graph.as_str()], |r| {
+            Ok(Edge {
+                from: HashId::from_stored(r.get::<_, String>(0)?),
+                to: HashId::from_stored(r.get::<_, String>(1)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// A graph's log, ordered by `seq`.
+    pub fn graph_log(&self, graph: &HashId) -> Result<Vec<LogEntry>> {
+        self.read_log("graph", graph.as_str())
+    }
+
+    /// A node's log, ordered by `seq`.
+    pub fn node_log(&self, node: &HashId) -> Result<Vec<LogEntry>> {
+        self.read_log("node", node.as_str())
+    }
+
+    fn read_log(&self, owner_kind: &str, owner_id: &str) -> Result<Vec<LogEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, kind, data FROM log_entries
+             WHERE owner_kind = ?1 AND owner_id = ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![owner_kind, owner_id], |r| {
+            let data: String = r.get(3)?;
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, data))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, at, kind, data) = row?;
+            out.push(LogEntry {
+                seq,
+                at,
+                kind,
+                data: serde_json::from_str(&data)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The ready set of a graph — the parallelizable frontier.
+    pub fn ready_set(&self, graph: &HashId) -> Result<Vec<HashId>> {
+        self.node_id_list(
+            "SELECT node_id FROM ready_nodes WHERE graph_id = ?1",
+            graph,
+        )
+    }
+
+    /// Whether a specific node is ready.
+    pub fn is_ready(&self, node: &HashId) -> Result<bool> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM ready_nodes WHERE node_id = ?1",
+                params![node.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// The island nodes of a graph.
+    pub fn islands(&self, graph: &HashId) -> Result<Vec<HashId>> {
+        self.node_id_list(
+            "SELECT node_id FROM island_nodes WHERE graph_id = ?1",
+            graph,
+        )
+    }
+
+    /// A graph's full derived state: primary status, islands indicator, and the
+    /// orthogonal `sealed` lock. `None` if the graph does not exist.
+    pub fn graph_state(&self, graph: &HashId) -> Result<Option<GraphState>> {
+        // One read transaction so the three views share a single WAL snapshot and
+        // cannot report a torn mix of pre- and post-mutation state.
+        let tx = self.conn.unchecked_transaction()?;
+        let sealed: Option<i64> = tx
+            .query_row(
+                "SELECT sealed FROM graphs WHERE id = ?1",
+                params![graph.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let status: String = tx.query_row(
+            "SELECT status FROM graph_primary_status WHERE graph_id = ?1",
+            params![graph.as_str()],
+            |r| r.get(0),
+        )?;
+        let islands: String = tx.query_row(
+            "SELECT islands FROM graph_islands WHERE graph_id = ?1",
+            params![graph.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(Some(GraphState {
+            status: parse_graph_status(&status)?,
+            islands: parse_islands(&islands)?,
+            sealed: sealed != 0,
+        }))
+    }
+
+    fn node_id_list(&self, sql: &str, graph: &HashId) -> Result<Vec<HashId>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![graph.as_str()], |r| {
+            Ok(HashId::from_stored(r.get::<_, String>(0)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+fn parse_graph_status(s: &str) -> Result<GraphStatus> {
+    match s {
+        "open" => Ok(GraphStatus::Open),
+        "ready_set_zero" => Ok(GraphStatus::ReadySetZero),
+        "complete" => Ok(GraphStatus::Complete),
+        _ => Err(Error::Conflict("unknown derived graph status")),
+    }
+}
+
+fn parse_islands(s: &str) -> Result<Islands> {
+    match s {
+        "none" => Ok(Islands::None),
+        "incomplete" => Ok(Islands::Incomplete),
+        "complete" => Ok(Islands::Complete),
+        _ => Err(Error::Conflict("unknown derived islands indicator")),
+    }
+}

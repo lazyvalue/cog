@@ -1,6 +1,6 @@
 # spec-graph — Graph substrate
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 The foundational domain model: graphs of nodes joined by directional edges, the
@@ -43,7 +43,9 @@ identifier supplied at creation (its identity model is out of scope here);
 grows); on a uniqueness clash at insert the `nonce` advances, then the length
 grows as a fallback. The id is fixed at creation and never recomputed when content
 changes. Graph ids use the same scheme over graph creation metadata, not over the
-node set.
+node set. A leading kind tag (`node` / `graph`) is hashed in as well, so the two
+id spaces cannot collide on matching surface strings. (The human-facing prefix is
+currently empty; see Revision History.)
 
 **Node lifecycle.** A node is created `open`. Legal transitions:
 `open→claimed` (claim), `claimed→open` (release), `open→closed` and
@@ -165,3 +167,7 @@ operator- or prototype-defined custom statuses.
 
 - 2026-08-06 — DRAFT — initial draft. Records ADR-0001 (omega gates execution),
   ADR-0002 (single deviation timeline), ADR-0003 (derived state never stored).
+- 2026-08-06 — ACTIVE — implemented in `cog-core` (types + id derivation) and
+  `cog-store` (schema, mutations, derivation views). Deviations from the initial
+  draft: node/graph ids are domain-separated by a leading kind tag; the
+  human-facing id prefix is empty for now (deferred).

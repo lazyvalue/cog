@@ -1,6 +1,6 @@
 # spec-storage — SQLite persistence
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 The durable owner of the graph substrate: the SQLite schema that persists base
@@ -146,3 +146,9 @@ it. Graph status is a view, not stored state.
 
 - 2026-08-06 — DRAFT — initial draft. Records ADR-0004 (derivation lives in SQL)
   and ADR-0005 (derivation as views, not a cache); builds on ADR-0003.
+- 2026-08-06 — ACTIVE — implemented in `cog-store`. Deviations from the initial
+  draft: migrations are hand-rolled on `PRAGMA user_version` (not
+  `rusqlite_migration`); write transactions use `BEGIN IMMEDIATE` so a contended
+  writer waits on `busy_timeout` rather than erroring; the `statuses` table is
+  seeded from `cog_core::Status::ALL`, keeping the enum as the single source of
+  the status→type map.

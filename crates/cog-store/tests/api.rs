@@ -1,0 +1,214 @@
+//! Contract tests for the cog-store public API — the seam other crates depend on.
+
+use cog_core::{GraphStatus, Islands, Status};
+use cog_store::{Error, Store};
+use serde_json::json;
+
+const ACTOR: &str = "tester";
+
+fn store() -> Store {
+    Store::open_in_memory().unwrap()
+}
+
+#[test]
+fn new_graph_has_omega_and_is_open() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "desc", None).unwrap();
+
+    let fetched = s.get_graph(&g.id).unwrap().unwrap();
+    assert_eq!(fetched.name, "g");
+    assert!(!fetched.sealed);
+
+    // Omega exists and, with no predecessors, is the sole ready node.
+    assert!(s.get_node(&g.omega).unwrap().is_some());
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![g.omega.clone()]);
+
+    let state = s.graph_state(&g.id).unwrap().unwrap();
+    assert_eq!(state.status, GraphStatus::Open);
+    assert_eq!(state.islands, Islands::None);
+    assert!(!state.sealed);
+}
+
+#[test]
+fn readiness_flows_along_a_chain_to_completion() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({"t": "a"})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+
+    // a is a root and ready; omega waits on a.
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![a.id.clone()]);
+    assert!(!s.is_ready(&g.omega).unwrap());
+
+    s.claim(ACTOR, &a.id).unwrap();
+    s.close(ACTOR, &a.id, Status::Done).unwrap();
+
+    // omega now unblocked.
+    assert_eq!(s.ready_set(&g.id).unwrap(), vec![g.omega.clone()]);
+
+    s.claim(ACTOR, &g.omega).unwrap();
+    s.close(ACTOR, &g.omega, Status::Done).unwrap();
+    assert_eq!(
+        s.graph_state(&g.id).unwrap().unwrap().status,
+        GraphStatus::Complete
+    );
+}
+
+#[test]
+fn double_claim_loses() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+
+    s.claim(ACTOR, &a.id).unwrap();
+    match s.claim(ACTOR, &a.id) {
+        Err(Error::Conflict(_)) => {}
+        other => panic!("second claim must conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn failure_unblocks_successors_like_done() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+
+    s.close(ACTOR, &a.id, Status::Failed).unwrap();
+    assert!(
+        s.is_ready(&g.omega).unwrap(),
+        "a failed predecessor still unblocks its successor"
+    );
+}
+
+#[test]
+fn reopen_regresses_downstream_readiness() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+
+    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    assert!(s.is_ready(&g.omega).unwrap());
+
+    s.reopen(ACTOR, &a.id).unwrap();
+    assert!(
+        !s.is_ready(&g.omega).unwrap(),
+        "reopening a predecessor must un-ready its successor"
+    );
+}
+
+#[test]
+fn cycles_are_rejected() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, &json!({"n": "b"})).unwrap();
+
+    s.add_edge(ACTOR, &g.id, &a.id, &b.id).unwrap();
+    assert!(matches!(
+        s.add_edge(ACTOR, &g.id, &b.id, &a.id),
+        Err(Error::Cycle)
+    ));
+    assert!(matches!(
+        s.add_edge(ACTOR, &g.id, &a.id, &a.id),
+        Err(Error::Cycle)
+    ));
+}
+
+#[test]
+fn omega_has_no_outgoing_edges() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    assert!(matches!(
+        s.add_edge(ACTOR, &g.id, &g.omega, &a.id),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn islands_are_separate_from_the_primary_axis() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    // An island: a node with no path to omega.
+    let orphan = s.add_node(ACTOR, &g.id, &json!({"n": "orphan"})).unwrap();
+
+    assert_eq!(s.islands(&g.id).unwrap(), vec![orphan.id.clone()]);
+    assert!(!s.is_ready(&orphan.id).unwrap(), "islands are never ready");
+    assert!(!s.ready_set(&g.id).unwrap().contains(&orphan.id));
+
+    let state = s.graph_state(&g.id).unwrap().unwrap();
+    assert_eq!(state.islands, Islands::Incomplete);
+    // Omega is still ready, so the primary axis is unaffected.
+    assert_eq!(state.status, GraphStatus::Open);
+}
+
+#[test]
+fn claimed_node_cannot_be_removed() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+
+    s.claim(ACTOR, &a.id).unwrap();
+    assert!(matches!(
+        s.tombstone_node(ACTOR, &a.id),
+        Err(Error::ClaimedRemoval)
+    ));
+
+    s.release(ACTOR, &a.id).unwrap();
+    s.tombstone_node(ACTOR, &a.id).unwrap();
+    // Tombstoned node drops out of the ready set.
+    assert!(!s.ready_set(&g.id).unwrap().contains(&a.id));
+}
+
+#[test]
+fn sealing_blocks_mutation_but_allows_unseal() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    s.seal(ACTOR, &g.id).unwrap();
+    assert!(matches!(
+        s.add_node(ACTOR, &g.id, &json!({})),
+        Err(Error::Sealed)
+    ));
+    assert!(s.graph_state(&g.id).unwrap().unwrap().sealed);
+
+    s.unseal(ACTOR, &g.id).unwrap();
+    s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+}
+
+#[test]
+fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+    s.claim(ACTOR, &a.id).unwrap();
+
+    let log = s.graph_log(&g.id).unwrap();
+    let kinds: Vec<&str> = log.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["graph_created", "node_added", "node_added", "edge_added", "status_changed"]
+    );
+    // seq is 0,1,2,... and strictly increasing.
+    for (i, entry) in log.iter().enumerate() {
+        assert_eq!(entry.seq, i as i64);
+    }
+
+    // The claim also appears in the node's own log.
+    let node_log = s.node_log(&a.id).unwrap();
+    assert_eq!(node_log.len(), 1);
+    assert_eq!(node_log[0].kind, "status_changed");
+    assert_eq!(node_log[0].seq, 0);
+}
+
+#[test]
+fn same_content_nodes_get_distinct_ids() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, &json!({"same": true})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, &json!({"same": true})).unwrap();
+    assert_ne!(a.id, b.id);
+}
