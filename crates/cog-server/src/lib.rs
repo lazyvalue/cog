@@ -17,7 +17,10 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
@@ -66,6 +69,9 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/node/release", post(node_release))
         .route("/v1/node/reopen", post(node_reopen))
         .route("/v1/node/close", post(node_close))
+        .route("/v1/node/heartbeat", post(node_heartbeat))
+        .route("/v1/graph/reclaim-stale", post(graph_reclaim_stale))
+        .route("/v1/admin/checkpoint", post(admin_checkpoint))
         .route("/v1/edge/add", post(edge_add))
         .route("/v1/edge/remove", post(edge_remove))
         // Reads.
@@ -80,6 +86,7 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/graph/:id/render", get(graph_render))
         .route("/v1/node/:id", get(node_get))
         .route("/v1/node/:id/log", get(node_log))
+        .route("/v1/graph/:id/events", get(graph_events))
         .route("/v1/health", get(health))
         // A panicking handler becomes a 500 instead of dropping the connection.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
@@ -504,6 +511,29 @@ async fn edge_remove(State(state): State<AppState>, headers: HeaderMap, body: By
     Ok(ok_notify(&state))
 }
 
+async fn node_heartbeat(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: NodeRef = parse(&body)?;
+    lock(&state).heartbeat(&actor, &req.node)?;
+    Ok(ok_notify(&state))
+}
+
+async fn graph_reclaim_stale(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRefBody = parse(&body)?;
+    // A reclaim flips expired claims back to open, so it can grow the ready set.
+    let reclaimed = lock(&state).reclaim_expired(&actor, &req.graph)?;
+    state.ready.notify_waiters();
+    Ok(Json(json!({"reclaimed": reclaimed})).into_response())
+}
+
+/// Checkpoint the WAL on demand. An admin op, not a graph mutation, so it needs
+/// no `X-Cog-Actor`.
+async fn admin_checkpoint(State(state): State<AppState>) -> ApiResult {
+    lock(&state).checkpoint()?;
+    Ok(ok())
+}
+
 // --- Reads ----------------------------------------------------------------
 
 async fn graphs(State(state): State<AppState>, Query(q): Query<GraphsQuery>) -> ApiResult {
@@ -586,6 +616,44 @@ async fn node_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiR
 async fn node_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let log = lock(&state).node_log(&HashId::from_stored(id))?;
     Ok(Json(log).into_response())
+}
+
+/// A read-only SSE stream of a graph's state (spec-ops watch). Emits the current
+/// state on connect, then re-emits on every mutation (via the shared `Notify`).
+/// Each event's JSON data is `{"status": <graph_state or null>, "ready": [ids]}`;
+/// a missing graph yields `{"status": null, "ready": []}` rather than an error.
+async fn graph_events(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let id = HashId::from_stored(id);
+    let stream = async_stream::stream! {
+        // The store guard is taken only inside `snapshot` and dropped before the
+        // yield, so it never spans the `.await` on the next notification.
+        yield Ok::<Event, std::convert::Infallible>(snapshot(&state, &id));
+        loop {
+            state.ready.notified().await;
+            yield Ok(snapshot(&state, &id));
+        }
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Read a graph's current `{status, ready}` snapshot as one SSE event. Locks the
+/// store to read, then drops the guard before returning — the caller never holds
+/// it across an `.await`.
+fn snapshot(state: &AppState, id: &HashId) -> Event {
+    let store = lock(state);
+    let data = match store.graph_state(id) {
+        Ok(Some(gs)) => {
+            let ready = store.ready_set(id).unwrap_or_default();
+            json!({"status": gs, "ready": ready})
+        }
+        // Unknown graph or a read error: report an empty, statusless snapshot
+        // rather than panicking or dropping the connection.
+        _ => json!({"status": null, "ready": []}),
+    };
+    // `data` is always a plain JSON value, so serialization cannot fail.
+    Event::default().json_data(data).expect("snapshot serializes")
 }
 
 async fn health() -> Json<Value> {

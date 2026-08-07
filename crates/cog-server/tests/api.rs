@@ -546,3 +546,113 @@ fn import_creates_graph_with_nodes_and_edges() {
     assert!(nodes.iter().any(|n| n["name"] == "a"), "node a present by name");
     assert!(nodes.iter().any(|n| n["name"] == "b"), "node b present by name");
 }
+
+#[test]
+fn heartbeat_extends_a_claimed_node() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "n", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    // A heartbeat on a claimed node succeeds.
+    let resp = post(&client, &base, "/v1/node/claim", "a", json!({"node": nid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post(&client, &base, "/v1/node/heartbeat", "a", json!({"node": nid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["ok"], true);
+
+    // A heartbeat on a node that is not claimed conflicts.
+    let other: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "m", "content": {}}))
+        .json()
+        .unwrap();
+    let oid = other["id"].as_str().unwrap().to_string();
+    let resp = post(&client, &base, "/v1/node/heartbeat", "a", json!({"node": oid}));
+    assert_error(resp, StatusCode::CONFLICT, "conflict");
+
+    // No actor header is rejected.
+    let resp = client
+        .post(format!("{base}/v1/node/heartbeat"))
+        .json(&json!({"node": nid}))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
+}
+
+#[test]
+fn reclaim_stale_reports_zero_when_nothing_expired() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let resp = post(&client, &base, "/v1/graph/reclaim-stale", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["reclaimed"], 0);
+}
+
+#[test]
+fn admin_checkpoint_is_ok_without_actor() {
+    let base = spawn_server();
+    let resp = Client::new()
+        .post(format!("{base}/v1/admin/checkpoint"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["ok"], true);
+}
+
+#[test]
+fn events_stream_emits_initial_snapshot() {
+    use std::io::{BufRead, BufReader};
+
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .get(format!("{base}/v1/graph/{gid}/events"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(ct.starts_with("text/event-stream"), "unexpected content-type {ct}");
+
+    // Read the first `data:` line, parse it, then drop the connection.
+    let mut reader = BufReader::new(resp);
+    let mut data = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "stream closed before a data line");
+        if let Some(rest) = line.strip_prefix("data:") {
+            data = rest.trim().to_string();
+            break;
+        }
+    }
+    let snapshot: Value = serde_json::from_str(&data).unwrap();
+    assert!(snapshot["ready"].is_array(), "snapshot carries a ready array");
+    assert!(snapshot["status"]["status"].is_string(), "snapshot carries the graph status");
+}

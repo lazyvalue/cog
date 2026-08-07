@@ -41,8 +41,46 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", cli.addr))?;
     eprintln!("cogd: listening on {} (db {})", cli.addr, db.display());
-    cog_server::serve(listener, state).await?;
+
+    // Serve until SIGTERM/SIGINT, then drain in-flight requests. The store handle
+    // outlives the router (built from a clone) so we can checkpoint after draining.
+    let app = cog_server::build_app(state.clone());
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Drained: flush the WAL into the database so an abrupt restart loses nothing.
+    {
+        let store = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(e) = store.checkpoint() {
+            eprintln!("cogd: checkpoint on shutdown failed: {e}");
+        }
+    }
+    eprintln!("cogd: checkpointed, exiting");
     Ok(())
+}
+
+/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM. On non-unix
+/// only Ctrl-C applies; the terminate branch never fires.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("installing the Ctrl-C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("installing the SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Resolve the database path. `--db`/`$COG_DB` (merged by clap) wins; otherwise
