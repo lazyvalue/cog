@@ -143,7 +143,13 @@ pub enum NodeCmd {
     /// Claim a node.
     Claim { id: String },
     /// Claim the next ready node of a graph.
-    ClaimNext { graph: String },
+    ClaimNext {
+        graph: String,
+        /// Long-poll: wait up to this many seconds for a ready node before
+        /// giving up (fractional seconds allowed).
+        #[arg(long)]
+        wait: Option<f64>,
+    },
     /// Release a node.
     Release { id: String },
     /// Reopen a node.
@@ -409,8 +415,16 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
         ),
         NodeCmd::Remove { id } => post("/v1/node/remove", json!({ "node": id })),
         NodeCmd::Claim { id } => post("/v1/node/claim", json!({ "node": id })),
-        NodeCmd::ClaimNext { graph } => {
-            post("/v1/node/claim-next", json!({ "graph": graph }))
+        NodeCmd::ClaimNext { graph, wait } => {
+            let path = match wait {
+                Some(secs) => format!("/v1/node/claim-next?wait={secs}"),
+                None => "/v1/node/claim-next".to_owned(),
+            };
+            Request {
+                method: Method::Post,
+                path,
+                body: Some(json!({ "graph": graph })),
+            }
         }
         NodeCmd::Release { id } => post("/v1/node/release", json!({ "node": id })),
         NodeCmd::Reopen { id } => post("/v1/node/reopen", json!({ "node": id })),
@@ -469,6 +483,24 @@ pub enum ClaimNext {
     Empty,
     /// Any other status — print the error envelope and exit `1`.
     Error,
+}
+
+/// The `--wait` seconds of a `claim-next` command, if any; `None` for every
+/// other command. Factored out so the request timeout is testable.
+fn claim_next_wait(command: &Command) -> Option<f64> {
+    match command {
+        Command::Node {
+            cmd: NodeCmd::ClaimNext { wait, .. },
+        } => *wait,
+        _ => None,
+    }
+}
+
+/// The per-request timeout for a `claim-next` long-poll: the `wait` plus a
+/// margin, so the client never times out before the server's own deadline.
+/// `None` (no `--wait`) keeps reqwest's default timeout.
+pub fn claim_next_timeout(wait: Option<f64>) -> Option<std::time::Duration> {
+    wait.map(|secs| std::time::Duration::from_secs_f64(secs + 10.0))
 }
 
 /// Map a `claim-next` HTTP status to its disposition. Factored out so the
@@ -563,13 +595,19 @@ fn execute(cli: Cli) -> Result<i32> {
     let full = format!("{}{}", url.trim_end_matches('/'), req.path);
 
     let client = reqwest::blocking::Client::new();
-    let builder = match req.method {
+    let mut builder = match req.method {
         Method::Get => client.get(&full),
         Method::Post => client
             .post(&full)
             .header("X-Cog-Actor", &actor)
             .json(&req.body.unwrap_or_else(|| json!({}))),
     };
+
+    // A `--wait` long-poll must not be cut off by the client's timeout before
+    // the server's own deadline.
+    if let Some(timeout) = claim_next_timeout(claim_next_wait(&cli.command)) {
+        builder = builder.timeout(timeout);
+    }
 
     let resp = match builder.send() {
         Ok(resp) => resp,
@@ -783,6 +821,32 @@ mod tests {
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/node/claim-next");
         assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
+    }
+
+    #[test]
+    fn maps_node_claim_next_with_wait() {
+        let r = req_of(&["cog", "node", "claim-next", "g1", "--wait", "5"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/claim-next?wait=5");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
+
+        let frac = req_of(&["cog", "node", "claim-next", "g1", "--wait", "0.5"]);
+        assert_eq!(frac.path, "/v1/node/claim-next?wait=0.5");
+    }
+
+    #[test]
+    fn claim_next_wait_and_timeout() {
+        let with = Cli::try_parse_from(["cog", "node", "claim-next", "g1", "--wait", "5"]).unwrap();
+        assert_eq!(claim_next_wait(&with.command), Some(5.0));
+        let without = Cli::try_parse_from(["cog", "node", "claim-next", "g1"]).unwrap();
+        assert_eq!(claim_next_wait(&without.command), None);
+
+        // The timeout covers the wait plus a margin; absent wait, no override.
+        assert_eq!(
+            claim_next_timeout(Some(5.0)),
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(claim_next_timeout(None), None);
     }
 
     #[test]
