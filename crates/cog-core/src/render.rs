@@ -239,6 +239,7 @@ mod tests {
             name: format!("name-{id}"),
             content: json!({"opaque": true}),
             status,
+            lease_expires_at: None,
         }
     }
 

@@ -53,6 +53,7 @@ impl Store {
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+                lease_expires_at: None,
             })),
         }
     }
@@ -100,6 +101,7 @@ impl Store {
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+                lease_expires_at: None,
             });
         }
         Ok(out)

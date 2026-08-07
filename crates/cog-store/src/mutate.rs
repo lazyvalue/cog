@@ -297,6 +297,7 @@ impl Store {
             name: name.to_string(),
             content: content.clone(),
             status: Status::Open,
+            lease_expires_at: None,
         })
     }
 
@@ -490,6 +491,7 @@ impl Store {
             name,
             content: serde_json::from_str(&content)?,
             status: Status::Claimed,
+            lease_expires_at: None,
         }))
     }
 
