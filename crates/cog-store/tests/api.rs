@@ -30,6 +30,14 @@ fn new_graph_has_omega_and_is_open() {
 }
 
 #[test]
+fn new_graph_is_not_a_prototype() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "desc", None).unwrap();
+    assert!(!g.prototype);
+    assert!(!s.get_graph(&g.id).unwrap().unwrap().prototype);
+}
+
+#[test]
 fn readiness_flows_along_a_chain_to_completion() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();

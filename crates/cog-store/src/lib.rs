@@ -16,7 +16,10 @@ mod read;
 
 /// Ordered, forward-only schema migrations. Index `i` migrates `user_version`
 /// from `i` to `i+1`.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_prototype.sql"),
+];
 
 /// A handle to an open cog database.
 pub struct Store {

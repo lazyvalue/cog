@@ -12,7 +12,7 @@ impl Store {
         let g = self
             .conn
             .query_row(
-                "SELECT id, name, description, omega_node_id, sealed FROM graphs WHERE id = ?1",
+                "SELECT id, name, description, omega_node_id, sealed, prototype FROM graphs WHERE id = ?1",
                 params![id.as_str()],
                 |r| {
                     Ok(Graph {
@@ -21,7 +21,7 @@ impl Store {
                         description: r.get(2)?,
                         omega: HashId::from_stored(r.get::<_, String>(3)?),
                         sealed: r.get::<_, i64>(4)? != 0,
-                        prototype: false,
+                        prototype: r.get::<_, i64>(5)? != 0,
                     })
                 },
             )
@@ -58,7 +58,7 @@ impl Store {
     /// Every graph, so ids stay discoverable.
     pub fn list_graphs(&self) -> Result<Vec<Graph>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, omega_node_id, sealed FROM graphs ORDER BY created_at",
+            "SELECT id, name, description, omega_node_id, sealed, prototype FROM graphs ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Graph {
@@ -67,7 +67,7 @@ impl Store {
                 description: r.get(2)?,
                 omega: HashId::from_stored(r.get::<_, String>(3)?),
                 sealed: r.get::<_, i64>(4)? != 0,
-                prototype: false,
+                prototype: r.get::<_, i64>(5)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
