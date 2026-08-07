@@ -25,14 +25,13 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 - **Ops** — `spec-ops` ACTIVE: **leases** (heartbeat + reclaim of dead workers),
   **durable shutdown** (SIGTERM checkpoint + `admin checkpoint`), **`graph watch`**
   (SSE). Verified end to end, including surviving SIGTERM + WAL deletion.
+- **Node I/O** — `spec-io` ACTIVE: **output** on `close --output`, **`node inputs`**
+  (predecessors' outputs), opt-in **`claim-next --with-inputs`** bundle. The
+  communication half — results flow along the edges. Verified end to end.
 
 ## Open
 
-- **Node output + inputs** — `READY` (next) — `close --output <json>` stores an
-  output on the node; `node inputs <id>` returns predecessors' outputs; opt-in
-  `claim-next --with-inputs` bundles `{node, inputs}` (option 3 — claim stays a
-  bare node by default). The "communication" half of the brief.
-- **Topics on updates** — `READY` — `node update <id> --topic <t> --data <json>` +
+- **Topics on updates** — `READY` (next) — `node update <id> --topic <t> --data <json>` +
   `graph updates <g> --topic <t>` grouped by node. Subsumes a deviation view and
   log filtering; operator picks the topics.
 - **Log filtering** — subsumed by topics on updates (above).

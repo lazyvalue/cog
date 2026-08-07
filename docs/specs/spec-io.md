@@ -1,6 +1,6 @@
 # spec-io — node output and inputs
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-07
 
 The communication half of cog: a node produces an **output** when it closes, and a
@@ -72,3 +72,8 @@ when a worker wants work and data in one round-trip.
 
 - 2026-08-07 — DRAFT — initial draft. Built autonomously by dogfooding
   `/plan` → `/implement`.
+- 2026-08-07 — ACTIVE — implemented across `cog-core` (Node.output), `cog-store`
+  (migration 0005, output on close, `inputs`), `cogd` (close output, `node
+  inputs`, `claim-next ?with_inputs`), and `cog`. Verified: a `build` output flowed
+  to the `test` worker via `claim-next --with-inputs` in one call; the default
+  claim shape stayed a bare node.
