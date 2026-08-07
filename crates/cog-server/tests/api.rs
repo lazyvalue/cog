@@ -146,6 +146,50 @@ fn full_flow_create_add_edge_claim_close() {
 }
 
 #[test]
+fn render_returns_text_in_both_modes() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"task": 1}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": nid, "to": omega}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Mermaid mode: a flowchart mentioning the omega node.
+    let resp = client.get(format!("{base}/v1/graph/{gid}/render?mode=mermaid")).send().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["mode"], "mermaid");
+    let text = body["text"].as_str().unwrap();
+    assert!(text.contains("graph TD"), "mermaid text should contain the flowchart header");
+    assert!(text.contains(&omega), "mermaid text should mention the omega id");
+
+    // Default mode is ascii.
+    let resp = client.get(format!("{base}/v1/graph/{gid}/render")).send().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["mode"], "ascii");
+    assert!(body["text"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // An unrecognized mode is rejected.
+    let resp = client.get(format!("{base}/v1/graph/{gid}/render?mode=bogus")).send().unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "bad_request");
+
+    // A missing graph is not found.
+    let resp = client.get(format!("{base}/v1/graph/nonexistent/render")).send().unwrap();
+    assert_error(resp, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[test]
 fn double_claim_conflicts() {
     let base = spawn_server();
     let client = Client::new();

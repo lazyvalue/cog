@@ -62,6 +62,7 @@ pub fn build_app(state: SharedStore) -> Router {
         .route("/v1/graph/:id/nodes", get(graph_nodes))
         .route("/v1/graph/:id/edges", get(graph_edges))
         .route("/v1/graph/:id/log", get(graph_log))
+        .route("/v1/graph/:id/render", get(graph_render))
         .route("/v1/node/:id", get(node_get))
         .route("/v1/node/:id/log", get(node_log))
         .route("/v1/health", get(health))
@@ -243,6 +244,12 @@ struct GraphsQuery {
     prototype: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct RenderQuery {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 // --- Mutations ------------------------------------------------------------
 
 async fn graph_create(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
@@ -417,6 +424,25 @@ async fn graph_edges(State(state): State<SharedStore>, Path(id): Path<String>) -
 async fn graph_log(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
     let log = lock(&state).graph_log(&HashId::from_stored(id))?;
     Ok(Json(log).into_response())
+}
+
+async fn graph_render(
+    State(state): State<SharedStore>,
+    Path(id): Path<String>,
+    Query(q): Query<RenderQuery>,
+) -> ApiResult {
+    let mode_str = q.mode.as_deref().unwrap_or("ascii").to_string();
+    let mode = cog_core::render::Mode::from_str(&mode_str)
+        .ok_or_else(|| ApiError::BadRequest("unknown render mode".to_string()))?;
+    let id = HashId::from_stored(id);
+    let text = {
+        let store = lock(&state);
+        let graph = store.get_graph(&id)?.ok_or(Error::NotFound("graph"))?;
+        let nodes = store.list_nodes(&id, false)?;
+        let edges = store.list_edges(&id)?;
+        cog_core::render::render(&graph, &nodes, &edges, mode)
+    };
+    Ok(Json(json!({"mode": mode_str, "text": text})).into_response())
 }
 
 async fn node_get(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
