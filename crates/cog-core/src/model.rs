@@ -14,6 +14,7 @@ use crate::status::Status;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: HashId,
+    pub name: String,
     pub content: Value,
     pub status: Status,
 }

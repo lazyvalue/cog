@@ -49,6 +49,7 @@ impl Store {
             None => Ok(None),
             Some((id, content, status)) => Ok(Some(Node {
                 id: HashId::from_stored(id),
+                name: String::new(),
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
             })),
@@ -94,6 +95,7 @@ impl Store {
             let (id, content, status) = row?;
             out.push(Node {
                 id: HashId::from_stored(id),
+                name: String::new(),
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
             });

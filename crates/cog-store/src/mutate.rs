@@ -282,6 +282,7 @@ impl Store {
         tx.commit()?;
         Ok(Node {
             id: nid,
+            name: String::new(),
             content: content.clone(),
             status: Status::Open,
         })

@@ -59,11 +59,22 @@ pub fn render(graph: &Graph, nodes: &[Node], edges: &[Edge], mode: Mode) -> Stri
     let order = topo_order(nodes, &succ);
     let status_of: BTreeMap<&str, &str> =
         nodes.iter().map(|n| (n.id.as_str(), n.status.as_str())).collect();
+    let name_of: BTreeMap<&str, &str> =
+        nodes.iter().map(|n| (n.id.as_str(), n.name.as_str())).collect();
     let omega = graph.omega.as_str();
 
     match mode {
-        Mode::Ascii => to_ascii(&succ, &status_of, omega),
-        Mode::Mermaid => to_mermaid(&order, &succ, &status_of, omega),
+        Mode::Ascii => to_ascii(&succ, &status_of, &name_of, omega),
+        Mode::Mermaid => to_mermaid(&order, &succ, &status_of, &name_of, omega),
+    }
+}
+
+/// The display label for `id`: its name, or the id itself when the name is empty
+/// (so a node never renders blank while names are being backfilled).
+fn label_of<'a>(id: &'a str, name_of: &BTreeMap<&'a str, &'a str>) -> &'a str {
+    match name_of.get(id).copied() {
+        Some(name) if !name.is_empty() => name,
+        _ => id,
     }
 }
 
@@ -114,9 +125,10 @@ fn topo_order<'a>(
 /// one parent is drawn once and shown as `(↑ seen)` afterward, so every edge is
 /// represented without redrawing subtrees. Nodes unreachable from any root (an
 /// island, or a cycle remnant) are printed as their own roots so nothing is lost.
-fn to_ascii(
-    succ: &BTreeMap<&str, BTreeSet<&str>>,
-    status_of: &BTreeMap<&str, &str>,
+fn to_ascii<'a>(
+    succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    status_of: &BTreeMap<&'a str, &'a str>,
+    name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
 ) -> String {
     let mut has_incoming: BTreeSet<&str> = BTreeSet::new();
@@ -131,12 +143,12 @@ fn to_ascii(
     // roots did not reach.
     for &id in status_of.keys() {
         if !has_incoming.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, omega);
+            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, name_of, omega);
         }
     }
     for &id in status_of.keys() {
         if !visited.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, omega);
+            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, name_of, omega);
         }
     }
     out
@@ -152,11 +164,12 @@ fn walk_tree<'a>(
     visited: &mut BTreeSet<&'a str>,
     succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     status_of: &BTreeMap<&'a str, &'a str>,
+    name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
 ) {
     let status = status_of.get(id).copied().unwrap_or("unknown");
     let omark = if id == omega { " (omega)" } else { "" };
-    let label = format!("{id} [{status}]{omark}");
+    let label = format!("{} [{status}]{omark}", label_of(id, name_of));
 
     if is_root {
         out.push_str(&label);
@@ -181,24 +194,26 @@ fn walk_tree<'a>(
     };
     let n = children.len();
     for (i, &c) in children.iter().enumerate() {
-        walk_tree(c, &child_prefix, i + 1 == n, false, out, visited, succ, status_of, omega);
+        walk_tree(c, &child_prefix, i + 1 == n, false, out, visited, succ, status_of, name_of, omega);
     }
 }
 
-fn to_mermaid(
-    order: &[&str],
-    succ: &BTreeMap<&str, BTreeSet<&str>>,
-    status_of: &BTreeMap<&str, &str>,
+fn to_mermaid<'a>(
+    order: &[&'a str],
+    succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    status_of: &BTreeMap<&'a str, &'a str>,
+    name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
 ) -> String {
     let mut out = String::from("graph TD\n");
     for &id in order {
         let status = status_of.get(id).copied().unwrap_or("unknown");
+        let label = label_of(id, name_of);
         // Omega gets a distinct hexagon shape so it reads apart from the rest.
         if id == omega {
-            out.push_str(&format!("  {id}{{{{\"{id} · {status}\"}}}}\n"));
+            out.push_str(&format!("  {id}{{{{\"{label} · {status}\"}}}}\n"));
         } else {
-            out.push_str(&format!("  {id}[\"{id} · {status}\"]\n"));
+            out.push_str(&format!("  {id}[\"{label} · {status}\"]\n"));
         }
     }
     for &id in order {
@@ -221,6 +236,7 @@ mod tests {
     fn node(id: &str, status: Status) -> Node {
         Node {
             id: HashId::from_stored(id),
+            name: format!("name-{id}"),
             content: json!({"opaque": true}),
             status,
         }
@@ -251,8 +267,10 @@ mod tests {
         assert!(out.contains("n1"));
         assert!(out.contains("om"));
         assert!(out.contains("n1 --> om"));
-        // Omega marked with the distinct hexagon shape.
-        assert!(out.contains("om{{"));
+        // Labels show the node name, not the id.
+        assert!(out.contains("n1[\"name-n1 · open\"]"));
+        // Omega marked with the distinct hexagon shape, labelled by name.
+        assert!(out.contains("om{{\"name-om · open\"}}"));
     }
 
     #[test]
@@ -260,8 +278,8 @@ mod tests {
         let (g, nodes, edges) = tiny_graph();
         let out = render(&g, &nodes, &edges, Mode::Ascii);
         assert!(out.contains("graph (dependency tree)"));
-        assert!(out.contains("n1 [open]\n"), "root at the margin");
-        assert!(out.contains("└─ om [open] (omega)"), "omega is the indented child");
+        assert!(out.contains("name-n1 [open]\n"), "root at the margin, labelled by name");
+        assert!(out.contains("└─ name-om [open] (omega)"), "omega is the indented child");
         let n1 = out.find("n1").expect("n1 present");
         let om = out.find("om ").expect("om present");
         assert!(n1 < om, "root n1 renders before its child");
@@ -288,7 +306,7 @@ mod tests {
         let out = render(&g, &nodes, &edges, Mode::Ascii);
         assert!(!out.contains("ghost"));
         // With the only edge dropped, n1 and om are both roots — no connectors.
-        assert!(out.contains("n1 [open]\n"));
+        assert!(out.contains("name-n1 [open]\n"));
         assert!(!out.contains("└─"));
     }
 
@@ -319,6 +337,26 @@ mod tests {
         assert_eq!(out.matches("(↑ seen)").count(), 1, "shared node back-referenced once");
         assert!(out.contains("(omega)"));
         assert!(out.contains("├─ ") && out.contains("└─ "), "has branch connectors");
+    }
+
+    #[test]
+    fn empty_name_falls_back_to_id() {
+        // A node with no name yet (the store placeholder) shows its id, not blank.
+        let graph = Graph {
+            id: HashId::from_stored("g1"),
+            name: "tiny".to_string(),
+            description: String::new(),
+            omega: HashId::from_stored("om"),
+            sealed: false,
+            prototype: false,
+        };
+        let mut n1 = node("n1", Status::Open);
+        n1.name = String::new();
+        let nodes = vec![n1, node("om", Status::Open)];
+        let ascii = render(&graph, &nodes, &[], Mode::Ascii);
+        assert!(ascii.contains("n1 [open]\n"), "empty name shows the id in ascii");
+        let mermaid = render(&graph, &nodes, &[], Mode::Mermaid);
+        assert!(mermaid.contains("n1[\"n1 · open\"]"), "empty name shows the id in mermaid");
     }
 
     #[test]
