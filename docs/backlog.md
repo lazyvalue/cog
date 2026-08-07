@@ -44,9 +44,19 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
   removing a node and instead only add / edit / remove edges. For now removal is
   allowed, and blocked while a node is claimed. Revisit when the mutation surface
   is specced.
+- **`cog status` / ping** — `DEFERRED` — a client command to check the server is up
+  (currently scripts curl `/v1/health`).
+- **Per-claim lease TTL** — `DEFERRED` — lease TTL is a 60s constant (`spec-ops`);
+  allow a per-claim override.
+- **SSE `graph watch` hardening** — `DEFERRED` — no auth (loopback only); a
+  `Lagged` resync path and a TUI would help.
 
 ## Notes
 
-- The two `/spec` design reviewers (adversarial + architecture) are now wired into
-  the skill. The four pre-prototype specs had inline self-review only; re-review
-  them if revisited.
+- The two `/spec` design reviewers (adversarial + architecture) are wired into the
+  skill, but only **`spec-prototypes`** was actually run through both. Every other
+  spec (graph, storage, server, cli, render, ergonomics, ops, io) had inline
+  self-review only — re-review before hardening.
+- cog is self-hosting: build the next feature by `/plan`→`/implement` over a cog
+  graph (see the 2026-08-07 worklog). Start a `cogd` first.
+- `main` is the only branch; every feature is committed. Nine specs, all ACTIVE.

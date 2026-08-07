@@ -48,7 +48,21 @@ The graph substrate is specified in
 `docs/decisions/0000-template.md`); `docs/backlog.md` holds open work. Read the
 backlog before starting.
 
-## Build
+## Build & run
 
 - `cargo check` / `cargo test` from the repo root.
-- Run: `cargo run -p cog-cli -- hash-id "some task"`.
+- Start the server: `./target/debug/cogd --db <path>` (binds `127.0.0.1:7666`;
+  SIGTERM checkpoints and exits). Point the client at it with `COG_ADDR` or a
+  `.cog.config`, then: `cog graph create …`, `cog node claim-next <g> --wait 30`,
+  `cog graph render <g>`, etc.
+- cog is **self-hosting**: build features by `/plan`-ing a spec into a cog graph
+  and `/implement`-ing it — a subagent per ready node, driven off `cog graph ready`
+  / `cog node claim-next`, closing nodes as they land. See the recent worklogs for
+  worked examples.
+
+## Feature specs (all ACTIVE)
+
+`spec-graph`/`spec-storage` (substrate) · `spec-server`/`spec-cli` (client/server) ·
+`spec-prototypes` (clone) · `spec-render` · `spec-ergonomics` (names, claim-next
+`--wait`, `--field`, import) · `spec-ops` (leases, durable shutdown, watch SSE) ·
+`spec-io` (node output/inputs). ADR-0001…0007 record the load-bearing decisions.
