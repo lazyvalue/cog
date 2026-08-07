@@ -44,6 +44,15 @@ the claimed Node, or `204` when nothing is ready. The client `cog node claim-nex
 <graph>` prints the Node on `200` (exit 0) and exits **3** with no stdout on `204`,
 so `while n=$(cog node claim-next g); do …; done` terminates cleanly.
 
+**Blocking claim-next.** `?wait=<seconds>` (client `--wait <secs>`) turns the call
+into a long-poll: if no node is ready, the server waits up to that long for one to
+become ready, then claims and returns it; only on the deadline does it return
+`204`. The claim stays exclusive (the same CAS), so many blocked workers each get a
+distinct node. `cogd` wakes waiters via a `tokio::Notify` signaled after every
+mutation, with a short poll interval as a backstop; a waiter never holds the store
+lock while awaiting. The client widens its HTTP timeout to cover `wait`. `wait` is
+capped server-side.
+
 **Field extraction.** A global client flag `--field <key>` (and `-r`): on a
 successful JSON-**object** response, print only that top-level key's value raw
 (strings unquoted; objects/arrays as compact JSON). A missing key is an error
@@ -69,10 +78,11 @@ import <inline|@file|->`.
 
 - **Store**: `add_node` gains a `name`; `claim_next(actor, graph)`;
   `import_graph(...)`; `get_node`/`list_nodes`/`clone` carry the name.
-- **Server**: `POST /v1/node/add` body gains `name`; `POST /v1/node/claim-next`;
-  `POST /v1/graph/import`.
+- **Server**: `POST /v1/node/add` body gains `name`; `POST /v1/node/claim-next`
+  (optional `?wait=<secs>`); `POST /v1/graph/import`.
 - **CLI**: `cog node add <graph> --name <name> --content <json>`; `cog node
-  claim-next <graph>`; `cog graph import <spec>`; global `--field <key>`.
+  claim-next <graph> [--wait <secs>]`; `cog graph import <spec>`; global
+  `--field <key>`.
 
 ## Constraints
 
@@ -91,3 +101,5 @@ import <inline|@file|->`.
   `cog-store` (migration 0003, `claim_next`, `import_graph`), `cogd`, and `cog`.
   Verified end to end: `--field`, one-call import, names in render, and a
   `claim-next` dispatch loop draining a graph in dependency order.
+- 2026-08-07 — revision — `claim-next` gains an optional `?wait`/`--wait`
+  long-poll (block until a node is ready), backed by a `tokio::Notify` in `cogd`.
