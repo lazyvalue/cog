@@ -34,6 +34,7 @@ pub struct Graph {
     pub description: String,
     pub omega: HashId,
     pub sealed: bool,
+    pub prototype: bool,
 }
 
 /// One append-only log entry, shared shape for node and graph logs. `seq` is the

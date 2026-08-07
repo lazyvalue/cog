@@ -57,6 +57,7 @@ impl Store {
             description: description.to_string(),
             omega: oid,
             sealed: false,
+            prototype: false,
         })
     }
 

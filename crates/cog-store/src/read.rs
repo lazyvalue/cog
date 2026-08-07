@@ -21,6 +21,7 @@ impl Store {
                         description: r.get(2)?,
                         omega: HashId::from_stored(r.get::<_, String>(3)?),
                         sealed: r.get::<_, i64>(4)? != 0,
+                        prototype: false,
                     })
                 },
             )
@@ -66,6 +67,7 @@ impl Store {
                 description: r.get(2)?,
                 omega: HashId::from_stored(r.get::<_, String>(3)?),
                 sealed: r.get::<_, i64>(4)? != 0,
+                prototype: false,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
