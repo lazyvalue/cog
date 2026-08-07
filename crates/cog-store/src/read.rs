@@ -35,7 +35,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, name, content, status, lease_expires_at FROM nodes WHERE id = ?1",
+                "SELECT id, name, content, status, lease_expires_at, output FROM nodes WHERE id = ?1",
                 params![id.as_str()],
                 |r| {
                     let id: String = r.get(0)?;
@@ -43,19 +43,20 @@ impl Store {
                     let content: String = r.get(2)?;
                     let status: String = r.get(3)?;
                     let lease_expires_at: Option<i64> = r.get(4)?;
-                    Ok((id, name, content, status, lease_expires_at))
+                    let output: Option<String> = r.get(5)?;
+                    Ok((id, name, content, status, lease_expires_at, output))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((id, name, content, status, lease_expires_at)) => Ok(Some(Node {
+            Some((id, name, content, status, lease_expires_at, output)) => Ok(Some(Node {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
                 lease_expires_at,
-                output: None,
+                output: parse_output(output)?,
             })),
         }
     }
@@ -81,10 +82,10 @@ impl Store {
     /// A graph's nodes. Tombstoned nodes are excluded unless `include_tombstoned`.
     pub fn list_nodes(&self, graph: &HashId, include_tombstoned: bool) -> Result<Vec<Node>> {
         let sql = if include_tombstoned {
-            "SELECT id, name, content, status, lease_expires_at FROM nodes
+            "SELECT id, name, content, status, lease_expires_at, output FROM nodes
              WHERE graph_id = ?1 ORDER BY created_at"
         } else {
-            "SELECT id, name, content, status, lease_expires_at FROM nodes
+            "SELECT id, name, content, status, lease_expires_at, output FROM nodes
              WHERE graph_id = ?1 AND tombstoned = 0 ORDER BY created_at"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -95,18 +96,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, name, content, status, lease_expires_at) = row?;
+            let (id, name, content, status, lease_expires_at, output) = row?;
             out.push(Node {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
                 lease_expires_at,
-                output: None,
+                output: parse_output(output)?,
             });
         }
         Ok(out)
@@ -124,6 +126,36 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// A node's inputs — its predecessors' outputs (spec-io). For each
+    /// non-tombstoned incoming edge whose `from` node is also non-tombstoned,
+    /// returns the predecessor's `(id, name, output)`. Output is `None` when the
+    /// predecessor was closed without one (or is not yet closed). Ordered by
+    /// predecessor id for determinism.
+    pub fn inputs(
+        &self,
+        node: &HashId,
+    ) -> Result<Vec<(HashId, String, Option<serde_json::Value>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.id, n.name, n.output FROM edges e
+             JOIN nodes n ON n.id = e.from_id
+             WHERE e.to_id = ?1 AND e.tombstoned = 0 AND n.tombstoned = 0
+             ORDER BY n.id",
+        )?;
+        let rows = stmt.query_map(params![node.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, output) = row?;
+            out.push((HashId::from_stored(id), name, parse_output(output)?));
+        }
+        Ok(out)
     }
 
     /// A graph's log, ordered by `seq`.
@@ -226,6 +258,15 @@ impl Store {
             Ok(HashId::from_stored(r.get::<_, String>(0)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+/// Parse a stored output JSON string into a `Value`, or `None` when the column
+/// is NULL (spec-io: a node closed without an output).
+fn parse_output(stored: Option<String>) -> Result<Option<serde_json::Value>> {
+    match stored {
+        None => Ok(None),
+        Some(s) => Ok(Some(serde_json::from_str(&s)?)),
     }
 }
 

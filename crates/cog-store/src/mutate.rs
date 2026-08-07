@@ -441,7 +441,7 @@ impl Store {
     /// The claim carries a fresh lease `now + LEASE_TTL_NS` (spec-ops).
     pub fn claim(&mut self, actor: &str, node: &HashId) -> Result<()> {
         let lease = now_ns() + LEASE_TTL_NS;
-        self.transition(actor, node, "'open'", Status::Claimed, Some(lease))
+        self.transition(actor, node, "'open'", Status::Claimed, Some(lease), None)
     }
 
     /// Atomically claim one **ready** node of `graph` and return it, the natural
@@ -599,21 +599,29 @@ impl Store {
 
     /// Release a `claimed` node back to `open`. Clears the lease.
     pub fn release(&mut self, actor: &str, node: &HashId) -> Result<()> {
-        self.transition(actor, node, "'claimed'", Status::Open, None)
+        self.transition(actor, node, "'claimed'", Status::Open, None, None)
     }
 
     /// Close an `open` or `claimed` node with a resolution (`done`/`failed`/
-    /// `abandoned`).
-    pub fn close(&mut self, actor: &str, node: &HashId, resolution: Status) -> Result<()> {
+    /// `abandoned`). `output` attaches an opaque JSON result to the node as part
+    /// of the same close transition; `None` leaves any existing output unchanged
+    /// (spec-io).
+    pub fn close(
+        &mut self,
+        actor: &str,
+        node: &HashId,
+        resolution: Status,
+        output: Option<&Value>,
+    ) -> Result<()> {
         if resolution.status_type() != StatusType::Closed {
             return Err(Error::Conflict("resolution must be a closed status"));
         }
-        self.transition(actor, node, "'open', 'claimed'", resolution, None)
+        self.transition(actor, node, "'open', 'claimed'", resolution, None, output)
     }
 
     /// Reopen a `closed` node to `open`. Clears the lease.
     pub fn reopen(&mut self, actor: &str, node: &HashId) -> Result<()> {
-        self.transition(actor, node, "'closed'", Status::Open, None)
+        self.transition(actor, node, "'closed'", Status::Open, None, None)
     }
 
     /// Extend a claimed node's lease to `now + LEASE_TTL_NS` (spec-ops). Errors
@@ -668,7 +676,9 @@ impl Store {
     /// Compare-and-swap a node's status: succeed only if its current status type
     /// is in `allowed_from_types` (a SQL fragment of quoted type literals). `lease`
     /// sets `lease_expires_at` on success — `Some(ts)` when claiming, `None` to
-    /// clear it on release/close/reopen (spec-ops).
+    /// clear it on release/close/reopen (spec-ops). `output` writes the node's
+    /// opaque JSON result when `Some` (a close); `None` leaves it unchanged
+    /// (spec-io).
     fn transition(
         &mut self,
         actor: &str,
@@ -676,17 +686,28 @@ impl Store {
         allowed_from_types: &str,
         new_status: Status,
         lease: Option<i64>,
+        output: Option<&Value>,
     ) -> Result<()> {
         let at = now_ns();
+        let output_str = match output {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
         let tx = self.write_tx()?;
         let gid = graph_of_node(&tx, node)?;
         ensure_not_sealed(&tx, gid.as_str())?;
         // `allowed_from_types` is a fixed internal literal, never caller input.
+        // `COALESCE(?4, output)` writes a new output only when one is given; a
+        // `None` (SQL NULL bind) leaves the stored output unchanged.
         let sql = format!(
-            "UPDATE nodes SET status = ?2, lease_expires_at = ?3 WHERE id = ?1 AND tombstoned = 0
+            "UPDATE nodes SET status = ?2, lease_expires_at = ?3, output = COALESCE(?4, output)
+             WHERE id = ?1 AND tombstoned = 0
              AND status IN (SELECT name FROM statuses WHERE type IN ({allowed_from_types}))"
         );
-        let n = tx.execute(&sql, params![node.as_str(), new_status.as_str(), lease])?;
+        let n = tx.execute(
+            &sql,
+            params![node.as_str(), new_status.as_str(), lease, output_str],
+        )?;
         if n == 0 {
             return Err(Error::Conflict("status precondition not met"));
         }

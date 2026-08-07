@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_prototype.sql"),
     include_str!("../migrations/0003_node_name.sql"),
     include_str!("../migrations/0004_lease.sql"),
+    include_str!("../migrations/0005_output.sql"),
 ];
 
 /// A handle to an open cog database.

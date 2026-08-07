@@ -65,7 +65,7 @@ fn build(spec: &DagSpec) -> (Store, Graph, Vec<HashId>) {
         s.add_edge("t", &g.id, &nodes[i], &g.omega).unwrap();
     }
     for &i in &closed_set(spec) {
-        s.close("t", &nodes[i], Status::Done).unwrap();
+        s.close("t", &nodes[i], Status::Done, None).unwrap();
     }
     (s, g, nodes)
 }

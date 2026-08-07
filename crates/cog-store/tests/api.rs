@@ -49,13 +49,13 @@ fn readiness_flows_along_a_chain_to_completion() {
     assert!(!s.is_ready(&g.omega).unwrap());
 
     s.claim(ACTOR, &a.id).unwrap();
-    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
 
     // omega now unblocked.
     assert_eq!(s.ready_set(&g.id).unwrap(), vec![g.omega.clone()]);
 
     s.claim(ACTOR, &g.omega).unwrap();
-    s.close(ACTOR, &g.omega, Status::Done).unwrap();
+    s.close(ACTOR, &g.omega, Status::Done, None).unwrap();
     assert_eq!(
         s.graph_state(&g.id).unwrap().unwrap().status,
         GraphStatus::Complete
@@ -82,7 +82,7 @@ fn failure_unblocks_successors_like_done() {
     let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
-    s.close(ACTOR, &a.id, Status::Failed).unwrap();
+    s.close(ACTOR, &a.id, Status::Failed, None).unwrap();
     assert!(
         s.is_ready(&g.omega).unwrap(),
         "a failed predecessor still unblocks its successor"
@@ -96,7 +96,7 @@ fn reopen_regresses_downstream_readiness() {
     let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
-    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
     assert!(s.is_ready(&g.omega).unwrap());
 
     s.reopen(ACTOR, &a.id).unwrap();
@@ -450,7 +450,7 @@ fn claim_next_takes_the_smallest_ready_node_then_none() {
     assert!(s.claim_next(ACTOR, &g.id).unwrap().is_none());
 
     // Closing `a` unblocks omega, which claim-next then hands out.
-    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
     let second = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
     assert_eq!(second.id, g.omega);
     assert_eq!(second.status, Status::Claimed);
@@ -508,10 +508,10 @@ fn import_graph_builds_nodes_and_edges_in_one_call() {
     // Edges a→b→omega: only `a` is a ready root.
     assert_eq!(s.ready_set(&g.id).unwrap(), vec![map["a"].clone()]);
     s.claim(ACTOR, &map["a"]).unwrap();
-    s.close(ACTOR, &map["a"], Status::Done).unwrap();
+    s.close(ACTOR, &map["a"], Status::Done, None).unwrap();
     assert_eq!(s.ready_set(&g.id).unwrap(), vec![map["b"].clone()]);
     s.claim(ACTOR, &map["b"]).unwrap();
-    s.close(ACTOR, &map["b"], Status::Done).unwrap();
+    s.close(ACTOR, &map["b"], Status::Done, None).unwrap();
     assert_eq!(s.ready_set(&g.id).unwrap(), vec![g.omega.clone()]);
 }
 
@@ -567,7 +567,7 @@ fn claim_sets_a_lease_that_transitions_clear() {
     // Closing a claimed node also clears it.
     s.claim(ACTOR, &a.id).unwrap();
     assert!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at.is_some());
-    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
     assert_eq!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at, None);
 }
 
@@ -594,7 +594,7 @@ fn heartbeat_errors_on_a_non_claimed_node() {
 
     // Claimed then closed is no longer claimable-for-heartbeat.
     s.claim(ACTOR, &a.id).unwrap();
-    s.close(ACTOR, &a.id, Status::Done).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
     assert!(matches!(s.heartbeat(ACTOR, &a.id), Err(Error::Conflict(_))));
 }
 
@@ -611,6 +611,75 @@ fn heartbeat_extends_a_claimed_lease() {
     let second = s.get_node(&a.id).unwrap().unwrap().lease_expires_at.unwrap();
     assert!(second >= first, "heartbeat must not shorten the lease");
     assert_eq!(s.get_node(&a.id).unwrap().unwrap().status, Status::Claimed);
+}
+
+#[test]
+fn close_stores_output_and_omitting_it_leaves_none() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let with = s.add_node(ACTOR, &g.id, "with", &json!({})).unwrap();
+    let without = s.add_node(ACTOR, &g.id, "without", &json!({})).unwrap();
+
+    // Closing with an output stores it verbatim.
+    s.close(ACTOR, &with.id, Status::Done, Some(&json!({"x": 1})))
+        .unwrap();
+    assert_eq!(
+        s.get_node(&with.id).unwrap().unwrap().output,
+        Some(json!({"x": 1}))
+    );
+
+    // Closing without an output leaves it null.
+    s.close(ACTOR, &without.id, Status::Done, None).unwrap();
+    assert_eq!(s.get_node(&without.id).unwrap().unwrap().output, None);
+}
+
+#[test]
+fn reopen_then_close_overwrites_output() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+
+    s.close(ACTOR, &a.id, Status::Done, Some(&json!({"v": 1})))
+        .unwrap();
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 1})));
+
+    // A re-close with no output leaves the prior output in place.
+    s.reopen(ACTOR, &a.id).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, None).unwrap();
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 1})));
+
+    // A re-close with a new output overwrites (one output per node).
+    s.reopen(ACTOR, &a.id).unwrap();
+    s.close(ACTOR, &a.id, Status::Done, Some(&json!({"v": 2})))
+        .unwrap();
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 2})));
+}
+
+#[test]
+fn inputs_returns_predecessor_outputs_by_id() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "b", &json!({})).unwrap();
+    let c = s.add_node(ACTOR, &g.id, "c", &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &c.id).unwrap();
+    s.add_edge(ACTOR, &g.id, &b.id, &c.id).unwrap();
+
+    // a closes with an output; b closes without one.
+    s.close(ACTOR, &a.id, Status::Done, Some(&json!({"x": 1})))
+        .unwrap();
+    s.close(ACTOR, &b.id, Status::Done, None).unwrap();
+
+    // inputs(c) lists both predecessors, ordered by id, carrying their outputs.
+    let mut expected = vec![
+        (a.id.clone(), "a".to_string(), Some(json!({"x": 1}))),
+        (b.id.clone(), "b".to_string(), None),
+    ];
+    expected.sort_by(|l, r| l.0.as_str().cmp(r.0.as_str()));
+    assert_eq!(s.inputs(&c.id).unwrap(), expected);
+
+    // A node with no predecessors has no inputs.
+    assert!(s.inputs(&a.id).unwrap().is_empty());
 }
 
 #[test]
