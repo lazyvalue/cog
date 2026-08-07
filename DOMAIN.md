@@ -20,6 +20,11 @@ A node's mandatory human-readable label, for display and reference by people. No
 interpreted by cog and distinct from opaque content; not an identifier.
 _Avoid_: title, handle, key
 
+**Lease**:
+The expiry on a claim. A claimed node whose lease passes without a heartbeat is
+reclaimed to open, so a dead worker never holds a node forever.
+_Avoid_: lock, timeout, ttl
+
 **Edge**:
 A directional dependency from one node to another. Untyped.
 _Avoid_: link, arrow, relation, connection
