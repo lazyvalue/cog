@@ -17,18 +17,19 @@ designing. In brief: a **Graph** is a directed acyclic set of related **Nodes**
 node pointing to it is closed; each graph has a single terminal node.
 
 The graph substrate is specified in
-[docs/specs/spec-graph.md](docs/specs/spec-graph.md) (DRAFT). The provisional
-types in `crates/cog-core` predate it and must be reconciled with it before
-building storage or the CLI on them.
+[docs/specs/spec-graph.md](docs/specs/spec-graph.md) (ACTIVE) and implemented in
+`cog-core` + `cog-store`.
 
 ## Stack
 
-- Rust workspace (`crates/cog-core`, `crates/cog-cli`; `cog` binary).
-- SQLite for storage — specified in
-  [docs/specs/spec-storage.md](docs/specs/spec-storage.md) (DRAFT). The planned
-  `cog-store` crate (schema, transactional mutations, derivation views) is not yet
-  scaffolded.
-- CLI output is JSON on stdout. Input via CLI args, sometimes JSON (files, stdin).
+- Rust workspace: `cog-core` (types + id derivation), `cog-store` (SQLite
+  persistence + SQL-view derivation, [spec-storage](docs/specs/spec-storage.md)
+  ACTIVE), plus the scaffold `cog-cli` (to be reworked into the client).
+- Client/server ([ADR-0006](docs/decisions/0006-client-server-over-http.md)):
+  `cogd` owns `cog-store` behind a loopback HTTP API on port 7666
+  ([spec-server](docs/specs/spec-server.md) DRAFT); `cog` is the client
+  ([spec-cli](docs/specs/spec-cli.md), not yet written). Neither binary is built.
+- Client output is JSON on stdout. Input via args, sometimes JSON (files, stdin).
 
 ## Workflow (docs & specs)
 

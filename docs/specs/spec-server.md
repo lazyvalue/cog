@@ -1,0 +1,134 @@
+# spec-server — cogd HTTP server
+
+**Status:** DRAFT
+**Last updated:** 2026-08-06
+
+`cogd`, the server that owns `cog-store` and exposes it over a loopback HTTP API.
+It defines the wire protocol the `cog` client speaks (see `spec-cli`). Domain
+terms in **bold** are defined in [DOMAIN.md](../../DOMAIN.md).
+
+## Builds On
+
+- [spec-storage.md](spec-storage.md) — WHY: `cogd` owns a `cog-store` instance and
+  every endpoint is a store operation. HOW: it maps each mutation and read to an
+  HTTP request and serializes the domain types as JSON.
+
+Architecture per [ADR-0006](../decisions/0006-client-server-over-http.md): two
+binaries (`cogd`, `cog`); the client never opens the database.
+
+## Overview
+
+`cogd` is a foreground HTTP server. It holds one `cog-store` `Store` behind a
+mutex and serves an RPC-over-HTTP API under `/v1`: mutations are `POST
+/v1/{noun}/{verb}` with a JSON body, reads are `GET`. Requests and responses are
+`application/json`. The mutating **Actor** arrives in an `X-Cog-Actor` header.
+Errors use a single envelope. It binds loopback `127.0.0.1:7666` by default with
+no authentication.
+
+Named entities this spec introduces: the endpoint set (§ Interfaces), the error
+envelope and code→status map (§ Behaviors), and the default port `7666`.
+
+## Behaviors
+
+**Request handling.** Each request is decoded, the mutating ones locking the
+mutex, applied to the store, and the result serialized. A mutation and its store
+transaction are one unit — `cogd` adds no state of its own.
+
+**Concurrency.** The single `Store` sits behind a mutex, so all requests
+serialize (reads included). Correct and simple for a local tool; a connection
+pool for concurrent reads is a future change, not now.
+
+**Actor.** Every mutation requires an `X-Cog-Actor` header; its value is passed to
+the store as the mutation's actor. A mutation without the header is rejected
+(`actor_required`, 400) — attribution is mandatory. Reads ignore the header.
+
+**Errors.** Any failure returns `{"error":{"code":"…","message":"…"}}` with the
+status:
+
+| code | status |
+| --- | --- |
+| `bad_request` (malformed/missing body), `actor_required` | 400 |
+| `not_found` | 404 |
+| `conflict`, `sealed`, `claimed_removal` | 409 |
+| `cycle`, `cross_graph` | 422 |
+| `id_exhausted`, and internal (`sqlite`, `json`) | 500 |
+
+Store `Error` variants map to the like-named codes; `bad_request` and
+`actor_required` originate in `cogd` before the store is reached.
+
+**Database.** Resolution: `--db` > `$COG_DB` > default `$XDG_DATA_HOME/cog/cog.db`.
+`cogd` opens the store (running migrations) at startup.
+
+**Lifecycle & bind.** `cogd` runs in the foreground until killed; daemonizing is
+the operator's job. It binds `127.0.0.1:7666` by default (`--addr` overrides), no
+auth. `GET /v1/health` returns `{"status":"ok","version":"…"}` for the client's
+reachability check.
+
+## Data Model
+
+`cogd` owns no persistent state; `cog-store` (SQLite) is the durable owner. Wire
+values are the JSON serialization of the `cog-core` domain types — `Graph`,
+`Node`, `Edge`, `LogEntry`, and the derived `GraphState` (`{status, islands,
+sealed}`). Request bodies carry only ids and inputs; `content` fields are opaque
+JSON forwarded verbatim to the store.
+
+## Interfaces
+
+All paths are under `/v1`. Success bodies are bare JSON (no envelope); errors use
+the envelope above.
+
+**Mutations** — `POST`, JSON body, `X-Cog-Actor` required. Creates return the new
+object; the rest return `{"ok":true}`.
+
+| endpoint | body | response |
+| --- | --- | --- |
+| `graph/create` | `{name, description, omega_content?}` | `Graph` |
+| `graph/edit` | `{id, name, description}` | `{ok}` |
+| `graph/seal` / `graph/unseal` | `{id}` | `{ok}` |
+| `node/add` | `{graph, content}` | `Node` |
+| `node/edit` | `{node, content}` | `{ok}` |
+| `node/remove` | `{node}` | `{ok}` |
+| `node/claim` / `node/release` / `node/reopen` | `{node}` | `{ok}` |
+| `node/close` | `{node, resolution}` | `{ok}` |
+| `edge/add` / `edge/remove` | `{graph, from, to}` | `{ok}` |
+
+**Reads** — `GET`, no body, no actor.
+
+| endpoint | response |
+| --- | --- |
+| `/graphs` | `[Graph]` |
+| `/graph/{id}` | `Graph` |
+| `/graph/{id}/status` | `GraphState` |
+| `/graph/{id}/ready` | `[node id]` |
+| `/graph/{id}/islands` | `[node id]` |
+| `/graph/{id}/nodes` | `[Node]` (excludes tombstoned; `?include_tombstoned=true`) |
+| `/graph/{id}/edges` | `[Edge]` |
+| `/graph/{id}/log` | `[LogEntry]` |
+| `/node/{id}` | `Node` |
+| `/node/{id}/log` | `[LogEntry]` |
+| `/health` | `{status, version}` |
+
+`/graphs` and `/graph/{id}/nodes` require the `list_graphs` / `list_nodes` store
+reads added in the spec-storage revision of this date.
+
+Message surface: None.
+
+## State Machine
+
+None — request handling is stateless; all state lives in `cog-store`.
+
+## Constraints
+
+- Loopback bind, no authentication; remote access or auth would change the
+  transport contract and needs its own decision.
+- One `Store` behind a mutex; all requests serialize.
+- Mutations require `X-Cog-Actor`; reads never mutate.
+- The API is versioned under `/v1`.
+- `cogd` holds no state beyond the store handle; it is safe to restart.
+- Non-goals (other specs / later): authentication and remote access; a connection
+  pool; daemonization; the client (`spec-cli`); prototypes.
+
+## Revision History
+
+- 2026-08-06 — DRAFT — initial draft. Realizes ADR-0006; depends on the
+  spec-storage revision adding `list_graphs` / `list_nodes`.

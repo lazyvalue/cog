@@ -115,6 +115,9 @@ bind to it later.
   content, tombstone node; add edge (cycle-checked), tombstone edge; claim,
   release, close (with a `closed` inhabitant), reopen.
 - **Base reads**: get graph, get node, list edges, read a node or graph log.
+  `DRAFT` (pending implementation): `list_graphs` (all graphs) and `list_nodes`
+  (a graph's nodes, tombstoned excluded by default) — the discovery reads
+  `spec-server` needs so ids are not lost.
 - **Derived reads** (from the views): node readiness, the ready set, graph status
   and islands indicator, the island set.
 
@@ -152,3 +155,5 @@ it. Graph status is a view, not stored state.
   writer waits on `busy_timeout` rather than erroring; the `statuses` table is
   seeded from `cog_core::Status::ALL`, keeping the enum as the single source of
   the status→type map.
+- 2026-08-06 — revision — add two discovery reads (`list_graphs`, `list_nodes`)
+  to the interface, `DRAFT` pending implementation, needed by `spec-server`.
