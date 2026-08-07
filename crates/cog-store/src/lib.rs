@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_node_name.sql"),
     include_str!("../migrations/0004_lease.sql"),
     include_str!("../migrations/0005_output.sql"),
+    include_str!("../migrations/0006_log_actor_topic.sql"),
 ];
 
 /// A handle to an open cog database.
@@ -120,6 +121,8 @@ pub enum Error {
     ClaimedRemoval,
     /// An edge's endpoints are not in the named graph.
     CrossGraph,
+    /// A note's topic failed validation (spec-notes).
+    InvalidTopic(cog_core::TopicError),
     /// No unused id was found within the nonce/length search.
     IdExhausted,
 }
@@ -135,6 +138,7 @@ impl std::fmt::Display for Error {
             Error::Sealed => write!(f, "graph is sealed"),
             Error::ClaimedRemoval => write!(f, "a claimed node cannot be removed"),
             Error::CrossGraph => write!(f, "edge endpoints are in another graph"),
+            Error::InvalidTopic(e) => write!(f, "invalid topic: {e}"),
             Error::IdExhausted => write!(f, "could not allocate a unique id"),
         }
     }
@@ -145,6 +149,7 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) => Some(e),
             Error::Json(e) => Some(e),
+            Error::InvalidTopic(e) => Some(e),
             _ => None,
         }
     }

@@ -689,3 +689,160 @@ fn checkpoint_runs_without_error() {
     s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.checkpoint().unwrap();
 }
+
+// --- notes (spec-notes) ---------------------------------------------------
+
+#[test]
+fn add_note_is_blocked_by_the_seal() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    s.seal(ACTOR, &g.id).unwrap();
+    assert!(matches!(
+        s.add_note(ACTOR, &a.id, "deviation", &json!({"why": "x"})),
+        Err(Error::Sealed)
+    ));
+}
+
+#[test]
+fn add_note_succeeds_on_open_claimed_and_closed_nodes() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    // Open.
+    let open = s.add_node(ACTOR, &g.id, "open", &json!({})).unwrap();
+    let entry = s.add_note(ACTOR, &open.id, "t", &json!({"n": 1})).unwrap();
+    assert_eq!(entry.kind, "note");
+    assert_eq!(entry.topic.as_deref(), Some("t"));
+    assert_eq!(entry.actor, ACTOR);
+    assert_eq!(entry.data, json!({"n": 1}));
+
+    // Claimed.
+    let claimed = s.add_node(ACTOR, &g.id, "claimed", &json!({})).unwrap();
+    s.claim(ACTOR, &claimed.id).unwrap();
+    s.add_note(ACTOR, &claimed.id, "t", &json!({})).unwrap();
+
+    // Closed.
+    let closed = s.add_node(ACTOR, &g.id, "closed", &json!({})).unwrap();
+    s.claim(ACTOR, &closed.id).unwrap();
+    s.close(ACTOR, &closed.id, Status::Done, None).unwrap();
+    s.add_note(ACTOR, &closed.id, "t", &json!({})).unwrap();
+
+    assert_eq!(s.node_notes(&claimed.id, None).unwrap().len(), 1);
+    assert_eq!(s.node_notes(&closed.id, None).unwrap().len(), 1);
+}
+
+#[test]
+fn add_note_on_absent_or_tombstoned_node_is_not_found() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    // Absent.
+    let ghost = cog_core::HashId::from_stored("nope");
+    assert!(matches!(
+        s.add_note(ACTOR, &ghost, "t", &json!({})),
+        Err(Error::NotFound(_))
+    ));
+
+    // A note lands, then the node is tombstoned: further notes are rejected but
+    // the retained log still reads back.
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    s.add_note(ACTOR, &a.id, "t", &json!({"keep": true})).unwrap();
+    s.tombstone_node(ACTOR, &a.id).unwrap();
+    assert!(matches!(
+        s.add_note(ACTOR, &a.id, "t", &json!({})),
+        Err(Error::NotFound(_))
+    ));
+    let notes = s.node_notes(&a.id, None).unwrap();
+    assert_eq!(notes.len(), 1, "a tombstoned node's log is retained");
+    assert_eq!(notes[0].data, json!({"keep": true}));
+}
+
+#[test]
+fn add_note_rejects_an_invalid_topic() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    assert!(matches!(
+        s.add_note(ACTOR, &a.id, "", &json!({})),
+        Err(Error::InvalidTopic(_))
+    ));
+    let too_long = "a".repeat(65);
+    assert!(matches!(
+        s.add_note(ACTOR, &a.id, &too_long, &json!({})),
+        Err(Error::InvalidTopic(_))
+    ));
+}
+
+#[test]
+fn node_notes_filters_by_topic_and_treats_empty_as_absent() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 0})).unwrap();
+    s.add_note(ACTOR, &a.id, "decision", &json!({"i": 1})).unwrap();
+    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 2})).unwrap();
+
+    // No filter and empty-topic filter both return every note, seq-ordered.
+    let all = s.node_notes(&a.id, None).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(s.node_notes(&a.id, Some("")).unwrap().len(), 3);
+
+    // A topic filter narrows to matching notes.
+    let dev = s.node_notes(&a.id, Some("deviation")).unwrap();
+    assert_eq!(dev.len(), 2);
+    assert!(dev.iter().all(|e| e.topic.as_deref() == Some("deviation")));
+}
+
+#[test]
+fn graph_notes_groups_by_node_in_creation_order() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "b", &json!({})).unwrap();
+    // c is created but gets no note — it must be omitted.
+    let _c = s.add_node(ACTOR, &g.id, "c", &json!({})).unwrap();
+
+    // Notes interleaved across nodes; grouping and seq order must still hold.
+    s.add_note(ACTOR, &b.id, "t", &json!({"b": 0})).unwrap();
+    s.add_note(ACTOR, &a.id, "t", &json!({"a": 0})).unwrap();
+    s.add_note(ACTOR, &a.id, "t", &json!({"a": 1})).unwrap();
+
+    let groups = s.graph_notes(&g.id, None).unwrap();
+    // Two groups, ordered by node creation order (a before b); c omitted.
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].node, a.id);
+    assert_eq!(groups[0].name, "a");
+    assert_eq!(groups[1].node, b.id);
+
+    // a's two notes are seq-ordered within the group.
+    assert_eq!(groups[0].notes.len(), 2);
+    assert!(groups[0].notes[0].seq < groups[0].notes[1].seq);
+    assert_eq!(groups[0].notes[0].data, json!({"a": 0}));
+    assert_eq!(groups[1].notes.len(), 1);
+}
+
+#[test]
+fn graph_notes_omits_tombstoned_nodes_and_filters_by_topic() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "b", &json!({})).unwrap();
+    s.add_note(ACTOR, &a.id, "deviation", &json!({})).unwrap();
+    s.add_note(ACTOR, &a.id, "decision", &json!({})).unwrap();
+    s.add_note(ACTOR, &b.id, "deviation", &json!({})).unwrap();
+
+    // Tombstoning b drops its group entirely.
+    s.tombstone_node(ACTOR, &b.id).unwrap();
+    let all = s.graph_notes(&g.id, None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].node, a.id);
+
+    // Topic filter applies per group; empty topic == no filter.
+    let dev = s.graph_notes(&g.id, Some("deviation")).unwrap();
+    assert_eq!(dev.len(), 1);
+    assert_eq!(dev[0].notes.len(), 1);
+    assert_eq!(dev[0].notes[0].topic.as_deref(), Some("deviation"));
+    assert_eq!(s.graph_notes(&g.id, Some("")).unwrap()[0].notes.len(), 2);
+}

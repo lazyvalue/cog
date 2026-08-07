@@ -38,6 +38,17 @@ _Avoid_: result, value, return
 The outputs of a node's predecessors, gathered by following its incoming edges.
 _Avoid_: dependencies, args, upstream
 
+**Note**:
+An operator-authored log entry on a node, tagged with a **topic** and carrying
+opaque JSON. Cog never interprets the topic or the data. Distinct from the
+system-generated log entries a mutation writes.
+_Avoid_: update, comment, annotation, message
+
+**Topic**:
+A free-form operator-chosen label on a note, the axis notes are filtered and
+grouped by. Opaque to cog.
+_Avoid_: tag, channel, category, kind
+
 **Omega node**:
 The single sink node a graph completes by closing. Constructed automatically
 with the graph; may carry operator-specified content. Has no outgoing edges.

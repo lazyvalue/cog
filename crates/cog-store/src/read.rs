@@ -1,7 +1,9 @@
 //! Reads. Base-fact reads are plain selects; derived reads select from the
 //! recursive-CTE views (ADR-0005). Nothing here caches or stores derivation.
 
-use cog_core::{Edge, Graph, GraphState, GraphStatus, HashId, Islands, LogEntry, Node, Status};
+use cog_core::{
+    Edge, Graph, GraphState, GraphStatus, HashId, Islands, LogEntry, Node, NoteGroup, Status,
+};
 use rusqlite::{params, OptionalExtension};
 
 use crate::{Error, Result, Store};
@@ -170,22 +172,120 @@ impl Store {
 
     fn read_log(&self, owner_kind: &str, owner_id: &str) -> Result<Vec<LogEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, at, kind, data FROM log_entries
+            "SELECT seq, at, actor, kind, topic, data FROM log_entries
              WHERE owner_kind = ?1 AND owner_id = ?2 ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![owner_kind, owner_id], |r| {
-            let data: String = r.get(3)?;
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, data))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, at, kind, data) = row?;
+            let (seq, at, actor, kind, topic, data) = row?;
             out.push(LogEntry {
                 seq,
                 at,
+                actor,
                 kind,
+                topic,
                 data: serde_json::from_str(&data)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// A node's notes — its log filtered to `kind='note'`, ordered by `seq`
+    /// (spec-notes). An optional `topic` filters to a single topic; an empty
+    /// topic string is treated as no filter. Returns the notes of a tombstoned
+    /// node too — its log is retained.
+    pub fn node_notes(&self, node: &HashId, topic: Option<&str>) -> Result<Vec<LogEntry>> {
+        let topic = topic.filter(|t| !t.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, actor, kind, topic, data FROM log_entries
+             WHERE owner_kind = 'node' AND owner_id = ?1 AND kind = 'note'
+             AND (?2 IS NULL OR topic = ?2)
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![node.as_str(), topic], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, at, actor, kind, topic, data) = row?;
+            out.push(LogEntry {
+                seq,
+                at,
+                actor,
+                kind,
+                topic,
+                data: serde_json::from_str(&data)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every non-tombstoned node's notes in a graph, grouped by node (spec-notes).
+    /// Joins `log_entries` to `nodes`, keeping `kind='note'` node-owned entries.
+    /// Groups are ordered by node creation order; notes within a group by `seq`.
+    /// A node with no matching note is omitted. An optional `topic` (empty =
+    /// absent) filters every group.
+    pub fn graph_notes(&self, graph: &HashId, topic: Option<&str>) -> Result<Vec<NoteGroup>> {
+        let topic = topic.filter(|t| !t.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT n.id, n.name, le.seq, le.at, le.actor, le.kind, le.topic, le.data
+             FROM log_entries le
+             JOIN nodes n ON n.id = le.owner_id
+             WHERE le.owner_kind = 'node' AND le.kind = 'note'
+             AND n.graph_id = ?1 AND n.tombstoned = 0
+             AND (?2 IS NULL OR le.topic = ?2)
+             ORDER BY n.created_at, n.id, le.seq",
+        )?;
+        let rows = stmt.query_map(params![graph.as_str(), topic], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        // The query orders all of a node's notes consecutively, so a new node id
+        // starts a fresh group.
+        let mut out: Vec<NoteGroup> = Vec::new();
+        for row in rows {
+            let (id, name, seq, at, actor, kind, topic, data) = row?;
+            let entry = LogEntry {
+                seq,
+                at,
+                actor,
+                kind,
+                topic,
+                data: serde_json::from_str(&data)?,
+            };
+            match out.last_mut() {
+                Some(g) if g.node.as_str() == id => g.notes.push(entry),
+                _ => out.push(NoteGroup {
+                    node: HashId::from_stored(id),
+                    name,
+                    notes: vec![entry],
+                }),
+            }
         }
         Ok(out)
     }

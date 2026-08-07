@@ -28,13 +28,14 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 - **Node I/O** — `spec-io` ACTIVE: **output** on `close --output`, **`node inputs`**
   (predecessors' outputs), opt-in **`claim-next --with-inputs`** bundle. The
   communication half — results flow along the edges. Verified end to end.
+- **Notes** — `spec-notes` ACTIVE: operator-authored **notes** on a node
+  (`node add-note --topic --data`), read filtered + grouped by node
+  (`node read-notes`, `graph read-notes`). A note is a `kind="note"` log entry with
+  a **topic**; **actor** promoted to a first-class log column. Subsumes the
+  deviation view and log filtering. Verified end to end.
 
 ## Open
 
-- **Topics on updates** — `READY` (next) — `node update <id> --topic <t> --data <json>` +
-  `graph updates <g> --topic <t>` grouped by node. Subsumes a deviation view and
-  log filtering; operator picks the topics.
-- **Log filtering** — subsumed by topics on updates (above).
 - **Address nodes by name** — `DEFERRED` — `cog node claim <name> --graph <g>`;
   needs graph-scoped name resolution (names are mandatory now but non-unique).
 - **id human-facing prefix** — `DEFERRED` — currently empty; decide a scheme.

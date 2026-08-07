@@ -44,13 +44,27 @@ pub struct Graph {
 }
 
 /// One append-only log entry, shared shape for node and graph logs. `seq` is the
-/// authoritative order; `at` is server wall-clock nanoseconds.
+/// authoritative order; `at` is server wall-clock nanoseconds. `actor` is the
+/// author of every entry (system or note); `topic` is set only on notes and
+/// omitted from the JSON when absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub seq: i64,
     pub at: i64,
+    pub actor: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
     pub data: Value,
+}
+
+/// A node's notes, grouped for the `graph_notes` read. Carries the node's id and
+/// name alongside its notes ordered by `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteGroup {
+    pub node: HashId,
+    pub name: String,
+    pub notes: Vec<LogEntry>,
 }
 
 /// Primary derived graph status.

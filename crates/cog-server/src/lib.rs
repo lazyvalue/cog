@@ -69,6 +69,7 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/node/release", post(node_release))
         .route("/v1/node/reopen", post(node_reopen))
         .route("/v1/node/close", post(node_close))
+        .route("/v1/node/add-note", post(node_add_note))
         .route("/v1/node/heartbeat", post(node_heartbeat))
         .route("/v1/graph/reclaim-stale", post(graph_reclaim_stale))
         .route("/v1/admin/checkpoint", post(admin_checkpoint))
@@ -83,10 +84,12 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/graph/:id/nodes", get(graph_nodes))
         .route("/v1/graph/:id/edges", get(graph_edges))
         .route("/v1/graph/:id/log", get(graph_log))
+        .route("/v1/graph/:id/notes", get(graph_notes))
         .route("/v1/graph/:id/render", get(graph_render))
         .route("/v1/node/:id", get(node_get))
         .route("/v1/node/:id/inputs", get(node_inputs))
         .route("/v1/node/:id/log", get(node_log))
+        .route("/v1/node/:id/notes", get(node_notes))
         .route("/v1/graph/:id/events", get(graph_events))
         .route("/v1/health", get(health))
         // A panicking handler becomes a 500 instead of dropping the connection.
@@ -137,6 +140,7 @@ impl IntoResponse for ApiError {
                         StatusCode::CONFLICT
                     }
                     Error::Cycle | Error::CrossGraph => StatusCode::UNPROCESSABLE_ENTITY,
+                    Error::InvalidTopic(_) => StatusCode::BAD_REQUEST,
                     Error::IdExhausted | Error::Sqlite(_) | Error::Json(_) => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
@@ -160,6 +164,7 @@ fn store_code(e: &Error) -> &'static str {
         Error::Sealed => "sealed",
         Error::ClaimedRemoval => "claimed_removal",
         Error::CrossGraph => "cross_graph",
+        Error::InvalidTopic(_) => "invalid_topic",
         Error::IdExhausted => "id_exhausted",
     }
 }
@@ -307,6 +312,13 @@ struct NodeClose {
 }
 
 #[derive(Deserialize)]
+struct AddNote {
+    node: HashId,
+    topic: String,
+    data: Value,
+}
+
+#[derive(Deserialize)]
 struct EdgeRef {
     graph: HashId,
     from: HashId,
@@ -335,6 +347,14 @@ struct ClaimNextQuery {
     wait: Option<f64>,
     #[serde(default)]
     with_inputs: bool,
+}
+
+/// The optional `?topic=<t>` filter on the note reads. An absent or empty topic
+/// means no filter.
+#[derive(Deserialize, Default)]
+struct NotesQuery {
+    #[serde(default)]
+    topic: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -526,6 +546,13 @@ async fn node_close(State(state): State<AppState>, headers: HeaderMap, body: Byt
     Ok(ok_notify(&state))
 }
 
+async fn node_add_note(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: AddNote = parse(&body)?;
+    let entry = lock(&state).add_note(&actor, &req.node, &req.topic, &req.data)?;
+    Ok(Json(entry).into_response())
+}
+
 async fn edge_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: EdgeRef = parse(&body)?;
@@ -616,6 +643,18 @@ async fn graph_log(State(state): State<AppState>, Path(id): Path<String>) -> Api
     Ok(Json(log).into_response())
 }
 
+/// A graph's notes, grouped by node (spec-notes). Optional `?topic=<t>` filter; an
+/// absent or empty topic means no filter. A read, so no actor.
+async fn graph_notes(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult {
+    let topic = q.topic.as_deref().filter(|t| !t.is_empty());
+    let groups = lock(&state).graph_notes(&HashId::from_stored(id), topic)?;
+    Ok(Json(groups).into_response())
+}
+
 async fn graph_render(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -652,6 +691,18 @@ async fn node_inputs(State(state): State<AppState>, Path(id): Path<String>) -> A
 async fn node_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let log = lock(&state).node_log(&HashId::from_stored(id))?;
     Ok(Json(log).into_response())
+}
+
+/// A node's notes (spec-notes). Optional `?topic=<t>` filter; an absent or empty
+/// topic means no filter. A read, so no actor.
+async fn node_notes(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult {
+    let topic = q.topic.as_deref().filter(|t| !t.is_empty());
+    let notes = lock(&state).node_notes(&HashId::from_stored(id), topic)?;
+    Ok(Json(notes).into_response())
 }
 
 /// A read-only SSE stream of a graph's state (spec-ops watch). Emits the current

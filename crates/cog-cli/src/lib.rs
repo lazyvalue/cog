@@ -112,6 +112,12 @@ pub enum GraphCmd {
     Edges { id: String },
     /// Read a graph's log.
     Log { id: String },
+    /// Read a graph's notes, optionally filtered by topic.
+    ReadNotes {
+        id: String,
+        #[arg(long)]
+        topic: Option<String>,
+    },
     /// Render a graph as text (ascii by default, or mermaid). Prints the raw
     /// diagram, not JSON, so it can be piped.
     Render {
@@ -177,6 +183,22 @@ pub enum NodeCmd {
     },
     /// Extend a claimed node's lease (heartbeat).
     Heartbeat { id: String },
+    /// Add a note to a node.
+    AddNote {
+        id: String,
+        /// The note's topic (a short label).
+        #[arg(long)]
+        topic: String,
+        /// Note data: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        data: String,
+    },
+    /// Read a node's notes, optionally filtered by topic.
+    ReadNotes {
+        id: String,
+        #[arg(long)]
+        topic: Option<String>,
+    },
     /// Get a node.
     Get { id: String },
     /// Read a node's inputs (predecessors' outputs).
@@ -416,6 +438,13 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
         }
         GraphCmd::Edges { id } => get(format!("/v1/graph/{id}/edges")),
         GraphCmd::Log { id } => get(format!("/v1/graph/{id}/log")),
+        GraphCmd::ReadNotes { id, topic } => {
+            let path = match topic {
+                Some(topic) => format!("/v1/graph/{id}/notes?topic={}", encode_query(topic)),
+                None => format!("/v1/graph/{id}/notes"),
+            };
+            get(path)
+        }
         GraphCmd::Render { id, mermaid } => {
             let mode = if *mermaid { "mermaid" } else { "ascii" };
             get(format!("/v1/graph/{id}/render?mode={mode}"))
@@ -482,6 +511,20 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
             post("/v1/node/close", body)
         }
         NodeCmd::Heartbeat { id } => post("/v1/node/heartbeat", json!({ "node": id })),
+        NodeCmd::AddNote { id, topic, data } => {
+            cog_core::validate_topic(topic).map_err(|e| anyhow::anyhow!("invalid topic: {e}"))?;
+            post(
+                "/v1/node/add-note",
+                json!({ "node": id, "topic": topic, "data": resolve_json_input(data)? }),
+            )
+        }
+        NodeCmd::ReadNotes { id, topic } => {
+            let path = match topic {
+                Some(topic) => format!("/v1/node/{id}/notes?topic={}", encode_query(topic)),
+                None => format!("/v1/node/{id}/notes"),
+            };
+            get(path)
+        }
         NodeCmd::Get { id } => get(format!("/v1/node/{id}")),
         NodeCmd::Inputs { id } => get(format!("/v1/node/{id}/inputs")),
         NodeCmd::Log { id } => get(format!("/v1/node/{id}/log")),
@@ -631,6 +674,14 @@ fn print_success(text: &str, render: bool, field: Option<&str>) -> Result<()> {
         println!("{text}");
     }
     Ok(())
+}
+
+/// Percent-encode a value for use in a URL query string. A topic is free-form
+/// (only newlines are barred), so characters like `&`, `=`, `#`, and `+` must be
+/// escaped or the server would parse a truncated or wrong value. `NON_ALPHANUMERIC`
+/// over-encodes but is always correct and round-trips through the server's decoder.
+fn encode_query(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 fn get(path: String) -> Request {
@@ -1079,6 +1130,56 @@ mod tests {
         ]);
         assert_eq!(both.path, "/v1/node/claim-next?wait=30&with_inputs=true");
         assert_eq!(both.body.unwrap(), json!({ "graph": "g1" }));
+    }
+
+    #[test]
+    fn maps_node_add_note() {
+        let r = req_of(&[
+            "cog", "node", "add-note", "n1", "--topic", "deviation", "--data", "{\"why\":\"x\"}",
+        ]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/add-note");
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "node": "n1", "topic": "deviation", "data": { "why": "x" } })
+        );
+    }
+
+    #[test]
+    fn maps_node_read_notes_with_topic() {
+        let r = req_of(&["cog", "node", "read-notes", "n1", "--topic", "deviation"]);
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.path, "/v1/node/n1/notes?topic=deviation");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
+    fn read_notes_topic_is_percent_encoded() {
+        // A topic with query-significant characters must be escaped, or the server
+        // would parse `topic=before` and drop the rest.
+        let r = req_of(&["cog", "node", "read-notes", "n1", "--topic", "a&b=c#d+e"]);
+        assert_eq!(r.path, "/v1/node/n1/notes?topic=a%26b%3Dc%23d%2Be");
+    }
+
+    #[test]
+    fn maps_node_read_notes_without_topic() {
+        let r = req_of(&["cog", "node", "read-notes", "n1"]);
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.path, "/v1/node/n1/notes");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
+    fn maps_graph_read_notes() {
+        let with = req_of(&["cog", "graph", "read-notes", "g1", "--topic", "deviation"]);
+        assert_eq!(with.method, Method::Get);
+        assert_eq!(with.path, "/v1/graph/g1/notes?topic=deviation");
+        assert_eq!(with.body, None);
+
+        let without = req_of(&["cog", "graph", "read-notes", "g1"]);
+        assert_eq!(without.method, Method::Get);
+        assert_eq!(without.path, "/v1/graph/g1/notes");
+        assert_eq!(without.body, None);
     }
 
     #[test]

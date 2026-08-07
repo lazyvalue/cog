@@ -74,7 +74,9 @@ pub(crate) fn append_log(
     owner_kind: &str,
     owner_id: &str,
     at: i64,
+    actor: &str,
     kind: &str,
+    topic: Option<&str>,
     data: &Value,
 ) -> Result<i64> {
     let seq: i64 = tx.query_row(
@@ -83,9 +85,9 @@ pub(crate) fn append_log(
         |r| r.get(0),
     )?;
     tx.execute(
-        "INSERT INTO log_entries(owner_kind, owner_id, seq, at, kind, data)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![owner_kind, owner_id, seq, at, kind, data.to_string()],
+        "INSERT INTO log_entries(owner_kind, owner_id, seq, at, actor, kind, topic, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![owner_kind, owner_id, seq, at, actor, kind, topic, data.to_string()],
     )?;
     Ok(seq)
 }

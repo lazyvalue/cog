@@ -782,3 +782,120 @@ fn events_stream_emits_initial_snapshot() {
     assert!(snapshot["ready"].is_array(), "snapshot carries a ready array");
     assert!(snapshot["status"]["status"].is_string(), "snapshot carries the graph status");
 }
+
+#[test]
+fn add_note_returns_entry_and_reads_filter_by_topic() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {"task": 1}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    // Add a note: the response is the appended log entry.
+    let resp = post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "deviation", "data": {"why": "slow"}}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let entry: Value = resp.json().unwrap();
+    assert_eq!(entry["actor"], "opr");
+    assert_eq!(entry["kind"], "note");
+    assert_eq!(entry["topic"], "deviation");
+    assert_eq!(entry["data"]["why"], "slow");
+
+    // A second note under a different topic.
+    let resp = post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "review", "data": {"ok": true}}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Node notes, unfiltered: both notes.
+    let notes: Vec<Value> = client.get(format!("{base}/v1/node/{nid}/notes")).send().unwrap().json().unwrap();
+    assert_eq!(notes.len(), 2);
+
+    // Filter to a matching topic: one note.
+    let notes: Vec<Value> = client.get(format!("{base}/v1/node/{nid}/notes?topic=deviation")).send().unwrap().json().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["topic"], "deviation");
+
+    // A non-matching topic: empty.
+    let notes: Vec<Value> = client.get(format!("{base}/v1/node/{nid}/notes?topic=nope")).send().unwrap().json().unwrap();
+    assert!(notes.is_empty());
+
+    // An empty topic query means no filter: both notes.
+    let notes: Vec<Value> = client.get(format!("{base}/v1/node/{nid}/notes?topic=")).send().unwrap().json().unwrap();
+    assert_eq!(notes.len(), 2);
+}
+
+#[test]
+fn graph_notes_groups_by_node() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "t", "data": {"n": 1}}));
+
+    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/notes")).send().unwrap().json().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["node"], nid);
+    assert_eq!(groups[0]["name"], "task-1");
+    let notes = groups[0]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["topic"], "t");
+
+    // A non-matching topic filter drops the group.
+    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/notes?topic=nope")).send().unwrap().json().unwrap();
+    assert!(groups.is_empty());
+}
+
+#[test]
+fn add_note_on_sealed_graph_is_conflict() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    let resp = post(&client, &base, "/v1/graph/seal", "a", json!({"id": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "t", "data": {}}));
+    assert_error(resp, StatusCode::CONFLICT, "sealed");
+}
+
+#[test]
+fn add_note_with_empty_topic_is_bad_request() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    let resp = post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "", "data": {}}));
+    assert_error(resp, StatusCode::BAD_REQUEST, "invalid_topic");
+}

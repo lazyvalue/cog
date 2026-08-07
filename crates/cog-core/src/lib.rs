@@ -9,7 +9,9 @@ pub mod id;
 pub mod model;
 pub mod render;
 pub mod status;
+pub mod topic;
 
 pub use id::{adaptive_length, graph_id, node_id, HashId};
-pub use model::{Edge, Graph, GraphState, GraphStatus, Islands, LogEntry, Node};
+pub use model::{Edge, Graph, GraphState, GraphStatus, Islands, LogEntry, Node, NoteGroup};
 pub use status::{Status, StatusType};
+pub use topic::{validate_topic, TopicError, MAX_TOPIC_LEN};

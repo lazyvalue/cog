@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use cog_core::{Graph, HashId, Node, Status, StatusType};
+use cog_core::{Graph, HashId, LogEntry, Node, Status, StatusType};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -47,14 +47,16 @@ impl Store {
              VALUES (?1, ?2, 'omega', ?3, 'open', 0, ?4)",
             params![oid.as_str(), gid.as_str(), omega_str, at],
         )?;
-        append_log(&tx, "graph", gid.as_str(), at, "graph_created", &json!({"actor": actor}))?;
+        append_log(&tx, "graph", gid.as_str(), at, actor, "graph_created", None, &json!({}))?;
         append_log(
             &tx,
             "graph",
             gid.as_str(),
             at,
+            actor,
             "node_added",
-            &json!({"actor": actor, "node": oid.as_str(), "omega": true}),
+            None,
+            &json!({"node": oid.as_str(), "omega": true}),
         )?;
         tx.commit()?;
         Ok(Graph {
@@ -84,7 +86,7 @@ impl Store {
              WHERE id = ?1",
             params![graph.as_str(), name, description],
         )?;
-        append_log(&tx, "graph", graph.as_str(), at, "graph_edited", &json!({"actor": actor}))?;
+        append_log(&tx, "graph", graph.as_str(), at, actor, "graph_edited", None, &json!({}))?;
         tx.commit()?;
         Ok(())
     }
@@ -109,7 +111,7 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("graph"));
         }
-        append_log(&tx, "graph", graph.as_str(), at, kind, &json!({"actor": actor}))?;
+        append_log(&tx, "graph", graph.as_str(), at, actor, kind, None, &json!({}))?;
         tx.commit()?;
         Ok(())
     }
@@ -141,7 +143,7 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("graph"));
         }
-        append_log(&tx, "graph", graph.as_str(), at, kind, &json!({"actor": actor}))?;
+        append_log(&tx, "graph", graph.as_str(), at, actor, kind, None, &json!({}))?;
         tx.commit()?;
         Ok(())
     }
@@ -258,9 +260,10 @@ impl Store {
             "graph",
             target.as_str(),
             at,
+            actor,
             "clone",
+            None,
             &json!({
-                "actor": actor,
                 "source": source.as_str(),
                 "mapping": Value::Object(mapping_data),
             }),
@@ -292,8 +295,10 @@ impl Store {
             "graph",
             graph.as_str(),
             at,
+            actor,
             "node_added",
-            &json!({"actor": actor, "node": nid.as_str()}),
+            None,
+            &json!({"node": nid.as_str()}),
         )?;
         tx.commit()?;
         Ok(Node {
@@ -320,14 +325,16 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("node"));
         }
-        append_log(&tx, "node", node.as_str(), at, "content_edited", &json!({"actor": actor}))?;
+        append_log(&tx, "node", node.as_str(), at, actor, "content_edited", None, &json!({}))?;
         append_log(
             &tx,
             "graph",
             gid.as_str(),
             at,
+            actor,
             "content_edited",
-            &json!({"actor": actor, "node": node.as_str()}),
+            None,
+            &json!({"node": node.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -366,8 +373,10 @@ impl Store {
             "graph",
             gid.as_str(),
             at,
+            actor,
             "node_removed",
-            &json!({"actor": actor, "node": node.as_str()}),
+            None,
+            &json!({"node": node.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -399,8 +408,10 @@ impl Store {
             "graph",
             graph.as_str(),
             at,
+            actor,
             "edge_added",
-            &json!({"actor": actor, "from": from.as_str(), "to": to.as_str()}),
+            None,
+            &json!({"from": from.as_str(), "to": to.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -430,8 +441,10 @@ impl Store {
             "graph",
             graph.as_str(),
             at,
+            actor,
             "edge_removed",
-            &json!({"actor": actor, "from": from.as_str(), "to": to.as_str()}),
+            None,
+            &json!({"from": from.as_str(), "to": to.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -483,14 +496,16 @@ impl Store {
             return Err(Error::Conflict("status precondition not met"));
         }
         let to = Status::Claimed.as_str();
-        append_log(&tx, "node", &node, at, "status_changed", &json!({"actor": actor, "to": to}))?;
+        append_log(&tx, "node", &node, at, actor, "status_changed", None, &json!({"to": to}))?;
         append_log(
             &tx,
             "graph",
             graph.as_str(),
             at,
+            actor,
             "status_changed",
-            &json!({"actor": actor, "node": node, "to": to}),
+            None,
+            &json!({"node": node, "to": to}),
         )?;
 
         let (name, content) = tx.query_row(
@@ -580,8 +595,10 @@ impl Store {
             "graph",
             gid.as_str(),
             at,
+            actor,
             "graph_imported",
-            &json!({"actor": actor, "nodes": nodes.len(), "edges": edges.len()}),
+            None,
+            &json!({"nodes": nodes.len(), "edges": edges.len()}),
         )?;
         tx.commit()?;
         Ok((
@@ -624,6 +641,38 @@ impl Store {
         self.transition(actor, node, "'closed'", Status::Open, None, None)
     }
 
+    /// Append an operator note to a node's log (spec-notes). `kind="note"`, a
+    /// validated `topic`, and opaque JSON `data`. Allowed on any live node in any
+    /// status (open/claimed/closed); rejected on a tombstoned or absent node, and
+    /// respects the seal like any other mutation. Returns the appended entry.
+    pub fn add_note(
+        &mut self,
+        actor: &str,
+        node: &HashId,
+        topic: &str,
+        data: &Value,
+    ) -> Result<LogEntry> {
+        cog_core::validate_topic(topic).map_err(Error::InvalidTopic)?;
+        let at = now_ns();
+        let tx = self.write_tx()?;
+        let gid = graph_of_node(&tx, node)?;
+        ensure_not_sealed(&tx, gid.as_str())?;
+        // A note is allowed on any live node regardless of status; only tombstoned
+        // or absent is rejected. `node_status` filters `tombstoned = 0`, so `None`
+        // covers both cases.
+        node_status(&tx, node)?.ok_or(Error::NotFound("node"))?;
+        let seq = append_log(&tx, "node", node.as_str(), at, actor, "note", Some(topic), data)?;
+        tx.commit()?;
+        Ok(LogEntry {
+            seq,
+            at,
+            actor: actor.to_string(),
+            kind: "note".to_string(),
+            topic: Some(topic.to_string()),
+            data: data.clone(),
+        })
+    }
+
     /// Extend a claimed node's lease to `now + LEASE_TTL_NS` (spec-ops). Errors
     /// with `Conflict` if the node is not currently claimed. Logs a `heartbeat`
     /// event to the node and its graph.
@@ -640,14 +689,16 @@ impl Store {
         if n == 0 {
             return Err(Error::Conflict("node is not claimed"));
         }
-        append_log(&tx, "node", node.as_str(), at, "heartbeat", &json!({"actor": actor}))?;
+        append_log(&tx, "node", node.as_str(), at, actor, "heartbeat", None, &json!({}))?;
         append_log(
             &tx,
             "graph",
             gid.as_str(),
             at,
+            actor,
             "heartbeat",
-            &json!({"actor": actor, "node": node.as_str()}),
+            None,
+            &json!({"node": node.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -711,15 +762,17 @@ impl Store {
         if n == 0 {
             return Err(Error::Conflict("status precondition not met"));
         }
-        let node_data = json!({"actor": actor, "to": new_status.as_str()});
-        append_log(&tx, "node", node.as_str(), at, "status_changed", &node_data)?;
+        let node_data = json!({"to": new_status.as_str()});
+        append_log(&tx, "node", node.as_str(), at, actor, "status_changed", None, &node_data)?;
         append_log(
             &tx,
             "graph",
             gid.as_str(),
             at,
+            actor,
             "status_changed",
-            &json!({"actor": actor, "node": node.as_str(), "to": new_status.as_str()}),
+            None,
+            &json!({"node": node.as_str(), "to": new_status.as_str()}),
         )?;
         tx.commit()?;
         Ok(())
@@ -804,8 +857,10 @@ fn reclaim_expired_in(
             "graph",
             graph.as_str(),
             now,
+            actor,
             "lease_expired",
-            &json!({"actor": actor, "node": id}),
+            None,
+            &json!({"node": id}),
         )?;
     }
     Ok(expired.len())
