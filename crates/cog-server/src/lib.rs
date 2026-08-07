@@ -30,11 +30,24 @@ use serde_json::{json, Value};
 /// The shared store handle every handler locks.
 pub type SharedStore = Arc<Mutex<Store>>;
 
+/// Axum state: the shared store plus a wakeup signal. Long-polling `claim-next`
+/// waiters park on `ready`; every mutation that can change the ready set calls
+/// [`tokio::sync::Notify::notify_waiters`] so those waiters re-attempt promptly.
+#[derive(Clone)]
+struct AppState {
+    store: SharedStore,
+    ready: Arc<tokio::sync::Notify>,
+}
+
 type ApiResult = Result<Response, ApiError>;
 
 /// Build the router over a shared store. Kept separate from serving so tests can
 /// drive it without opening a database on disk.
-pub fn build_app(state: SharedStore) -> Router {
+pub fn build_app(store: SharedStore) -> Router {
+    let state = AppState {
+        store,
+        ready: Arc::new(tokio::sync::Notify::new()),
+    };
     Router::new()
         // Mutations.
         .route("/v1/graph/create", post(graph_create))
@@ -165,13 +178,20 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
 /// poisoned; recover the guard rather than propagating the panic, so one bad
 /// request cannot brick every later one. The panicking request itself is turned
 /// into a 500 by the catch-panic layer.
-fn lock(state: &SharedStore) -> std::sync::MutexGuard<'_, Store> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock(state: &AppState) -> std::sync::MutexGuard<'_, Store> {
+    state.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The bare `{"ok":true}` body the non-creating mutations return.
 fn ok() -> Response {
     Json(json!({"ok": true})).into_response()
+}
+
+/// Like [`ok`], but first wakes any long-polling `claim-next` waiters, since the
+/// mutation may have changed the ready set.
+fn ok_notify(state: &AppState) -> Response {
+    state.ready.notify_waiters();
+    ok()
 }
 
 // --- Request bodies -------------------------------------------------------
@@ -274,6 +294,16 @@ struct GraphsQuery {
     prototype: bool,
 }
 
+/// Upper bound on a long-poll `claim-next`, so a client cannot pin a worker
+/// thread indefinitely.
+const CLAIM_WAIT_CAP_SECS: f64 = 300.0;
+
+#[derive(Deserialize, Default)]
+struct ClaimNextQuery {
+    #[serde(default)]
+    wait: Option<f64>,
+}
+
 #[derive(Deserialize, Default)]
 struct RenderQuery {
     #[serde(default)]
@@ -282,7 +312,7 @@ struct RenderQuery {
 
 // --- Mutations ------------------------------------------------------------
 
-async fn graph_create(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphCreate = parse(&body)?;
     let graph = lock(&state).create_graph(
@@ -291,48 +321,50 @@ async fn graph_create(State(state): State<SharedStore>, headers: HeaderMap, body
         &req.description,
         req.omega_content.as_ref(),
     )?;
+    state.ready.notify_waiters();
     Ok(Json(graph).into_response())
 }
 
-async fn graph_edit(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_edit(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphEdit = parse(&body)?;
     lock(&state).edit_graph(&actor, &req.id, req.name.as_deref(), req.description.as_deref())?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn graph_seal(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_seal(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
     lock(&state).seal(&actor, &req.id)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn graph_unseal(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_unseal(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
     lock(&state).unseal(&actor, &req.id)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn graph_prototype(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_prototype(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
     lock(&state).mark_prototype(&actor, &req.id)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn graph_unprototype(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_unprototype(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
     lock(&state).unmark_prototype(&actor, &req.id)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn graph_clone(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_clone(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphClone = parse(&body)?;
     let mapping = lock(&state).clone(&actor, &req.source, &req.target)?;
+    state.ready.notify_waiters();
     let map: serde_json::Map<String, Value> = mapping
         .into_iter()
         .map(|(src, new)| (src.as_str().to_string(), Value::from(new.as_str())))
@@ -340,23 +372,58 @@ async fn graph_clone(State(state): State<SharedStore>, headers: HeaderMap, body:
     Ok(Json(Value::Object(map)).into_response())
 }
 
-async fn node_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeAdd = parse(&body)?;
     let node = lock(&state).add_node(&actor, &req.graph, &req.name, &req.content)?;
+    state.ready.notify_waiters();
     Ok(Json(node).into_response())
 }
 
-async fn node_claim_next(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_claim_next(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClaimNextQuery>,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRefBody = parse(&body)?;
-    match lock(&state).claim_next(&actor, &req.graph)? {
-        Some(node) => Ok(Json(node).into_response()),
-        None => Ok(StatusCode::NO_CONTENT.into_response()),
+
+    // Attempt the claim once. A claim changes the ready set, so wake other
+    // waiters. The store guard is dropped before we ever `.await`.
+    if let Some(node) = lock(&state).claim_next(&actor, &req.graph)? {
+        state.ready.notify_waiters();
+        return Ok(Json(node).into_response());
+    }
+
+    // Without a positive `wait` the endpoint keeps its non-blocking contract.
+    let wait = q.wait.unwrap_or(0.0);
+    if !(wait > 0.0) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    // Long-poll: retry until a node is ready or the (capped) deadline passes.
+    let wait = wait.min(CLAIM_WAIT_CAP_SECS);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(wait);
+    loop {
+        // Subscribe before the claim attempt so a mutation between attempt and
+        // await is not lost; the 250ms backstop covers the registration gap.
+        let notified = state.ready.notified();
+        if let Some(node) = lock(&state).claim_next(&actor, &req.graph)? {
+            state.ready.notify_waiters();
+            return Ok(Json(node).into_response());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(250));
+        // Timeout errors are the backstop tick; either way, retry the claim.
+        let _ = tokio::time::timeout(step, notified).await;
     }
 }
 
-async fn graph_import(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_import(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphImport = parse(&body)?;
     let nodes: Vec<(String, Value)> = req
@@ -373,6 +440,7 @@ async fn graph_import(State(state): State<SharedStore>, headers: HeaderMap, body
         &nodes,
         &edges,
     )?;
+    state.ready.notify_waiters();
     let ids: serde_json::Map<String, Value> = ids
         .into_iter()
         .map(|(name, id)| (name, Value::from(id.as_str())))
@@ -380,65 +448,65 @@ async fn graph_import(State(state): State<SharedStore>, headers: HeaderMap, body
     Ok(Json(json!({"graph": graph, "ids": ids})).into_response())
 }
 
-async fn node_edit(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_edit(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeEdit = parse(&body)?;
     lock(&state).edit_content(&actor, &req.node, &req.content)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn node_remove(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeRef = parse(&body)?;
     lock(&state).tombstone_node(&actor, &req.node)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn node_claim(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_claim(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeRef = parse(&body)?;
     lock(&state).claim(&actor, &req.node)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn node_release(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_release(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeRef = parse(&body)?;
     lock(&state).release(&actor, &req.node)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn node_reopen(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_reopen(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeRef = parse(&body)?;
     lock(&state).reopen(&actor, &req.node)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn node_close(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_close(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeClose = parse(&body)?;
     lock(&state).close(&actor, &req.node, req.resolution)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn edge_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn edge_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: EdgeRef = parse(&body)?;
     lock(&state).add_edge(&actor, &req.graph, &req.from, &req.to)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
-async fn edge_remove(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn edge_remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: EdgeRef = parse(&body)?;
     lock(&state).tombstone_edge(&actor, &req.graph, &req.from, &req.to)?;
-    Ok(ok())
+    Ok(ok_notify(&state))
 }
 
 // --- Reads ----------------------------------------------------------------
 
-async fn graphs(State(state): State<SharedStore>, Query(q): Query<GraphsQuery>) -> ApiResult {
+async fn graphs(State(state): State<AppState>, Query(q): Query<GraphsQuery>) -> ApiResult {
     let mut graphs = lock(&state).list_graphs()?;
     if q.prototype {
         graphs.retain(|g| g.prototype);
@@ -446,32 +514,32 @@ async fn graphs(State(state): State<SharedStore>, Query(q): Query<GraphsQuery>) 
     Ok(Json(graphs).into_response())
 }
 
-async fn graph_get(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let graph = lock(&state)
         .get_graph(&HashId::from_stored(id))?
         .ok_or(Error::NotFound("graph"))?;
     Ok(Json(graph).into_response())
 }
 
-async fn graph_status(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_status(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let state_ = lock(&state)
         .graph_state(&HashId::from_stored(id))?
         .ok_or(Error::NotFound("graph"))?;
     Ok(Json(state_).into_response())
 }
 
-async fn graph_ready(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_ready(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let ready = lock(&state).ready_set(&HashId::from_stored(id))?;
     Ok(Json(ready).into_response())
 }
 
-async fn graph_islands(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_islands(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let islands = lock(&state).islands(&HashId::from_stored(id))?;
     Ok(Json(islands).into_response())
 }
 
 async fn graph_nodes(
-    State(state): State<SharedStore>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<NodesQuery>,
 ) -> ApiResult {
@@ -479,18 +547,18 @@ async fn graph_nodes(
     Ok(Json(nodes).into_response())
 }
 
-async fn graph_edges(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_edges(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let edges = lock(&state).list_edges(&HashId::from_stored(id))?;
     Ok(Json(edges).into_response())
 }
 
-async fn graph_log(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn graph_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let log = lock(&state).graph_log(&HashId::from_stored(id))?;
     Ok(Json(log).into_response())
 }
 
 async fn graph_render(
-    State(state): State<SharedStore>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<RenderQuery>,
 ) -> ApiResult {
@@ -508,14 +576,14 @@ async fn graph_render(
     Ok(Json(json!({"mode": mode_str, "text": text})).into_response())
 }
 
-async fn node_get(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn node_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let node = lock(&state)
         .get_node(&HashId::from_stored(id))?
         .ok_or(Error::NotFound("node"))?;
     Ok(Json(node).into_response())
 }
 
-async fn node_log(State(state): State<SharedStore>, Path(id): Path<String>) -> ApiResult {
+async fn node_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let log = lock(&state).node_log(&HashId::from_stored(id))?;
     Ok(Json(log).into_response())
 }

@@ -413,6 +413,99 @@ fn claim_next_returns_ready_node_then_no_content() {
 }
 
 #[test]
+fn claim_next_wait_times_out_with_no_content() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    // A graph whose only ready node is omega — nothing else claimable, and omega
+    // is not returned until its predecessors close. With no ready non-omega node
+    // and a fresh graph, the first ready node is omega itself, which claim-next
+    // will claim; so add one open node that gates omega and claim it away first.
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": nid, "to": omega}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Claim the one ready node; now nothing is ready (omega gated by the open node).
+    let resp = post(&client, &base, "/v1/node/claim-next", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A bounded wait with nothing ready returns 204 after roughly the wait.
+    let start = std::time::Instant::now();
+    let resp = post(&client, &base, "/v1/node/claim-next?wait=0.3", "a", json!({"graph": gid}));
+    let elapsed = start.elapsed();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.text().unwrap().is_empty(), "204 should have an empty body");
+    assert!(elapsed >= std::time::Duration::from_millis(250), "should have waited ~0.3s, waited {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(2), "should not overshoot the wait, waited {elapsed:?}");
+}
+
+#[test]
+fn claim_next_wait_wakes_on_mutation() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    // Two nodes: `b` gates `a` (a→b), and `b` gates omega (b→omega). While both
+    // are open, `a` is the only ready node. Claim it away so nothing is ready,
+    // then close it from a background thread to make `b` ready.
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    let a: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "a", "content": {}}))
+        .json()
+        .unwrap();
+    let b: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "b", "content": {}}))
+        .json()
+        .unwrap();
+    let aid = a["id"].as_str().unwrap().to_string();
+    let bid = b["id"].as_str().unwrap().to_string();
+
+    // a depends on b, b depends on omega: a is the sole ready node while open.
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": aid, "to": bid}));
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": bid, "to": omega}));
+
+    // Claim a. Now nothing is ready until a closes and b becomes the frontier.
+    let claimed: Value = post(&client, &base, "/v1/node/claim-next", "a", json!({"graph": gid}))
+        .json()
+        .unwrap();
+    assert_eq!(claimed["id"], aid);
+
+    // Background thread: after a short delay, close a so b becomes ready.
+    let bg_base = base.clone();
+    let bg_gid = gid.clone();
+    let bg_aid = aid.clone();
+    let waker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let client = Client::new();
+        post(&client, &bg_base, "/v1/node/close", "a", json!({"node": bg_aid, "resolution": "done"}));
+        let _ = bg_gid; // graph id captured for clarity
+    });
+
+    // Long-poll with a generous wait; the mutation should wake us well before it.
+    let start = std::time::Instant::now();
+    let resp = post(&client, &base, "/v1/node/claim-next?wait=5", "a", json!({"graph": gid}));
+    let elapsed = start.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let claimed: Value = resp.json().unwrap();
+    assert_eq!(claimed["id"], bid, "the newly-ready node b should be claimed");
+    assert_eq!(claimed["status"], "claimed");
+    assert!(elapsed < std::time::Duration::from_secs(3), "wake should be well before the 5s deadline, took {elapsed:?}");
+
+    waker.join().unwrap();
+}
+
+#[test]
 fn import_creates_graph_with_nodes_and_edges() {
     let base = spawn_server();
     let client = Client::new();
