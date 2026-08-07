@@ -139,3 +139,46 @@ pub(crate) fn ensure_node_in_graph(
         Some(_) => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    /// Identical `(content, creator, created_ns)` yields the same nonce-0 id, so
+    /// the second allocation must skip past the row the first one took. This is
+    /// the collision fallback the api.rs tests only reach via differing timestamps.
+    #[test]
+    fn nonce_advances_past_a_taken_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        let tx = store.write_tx().unwrap();
+        // A graph to satisfy the nodes.graph_id foreign key.
+        tx.execute(
+            "INSERT INTO graphs(id, name, description, omega_node_id, created_at)
+             VALUES ('g', 'n', 'd', 'omega', 0)",
+            [],
+        )
+        .unwrap();
+
+        let content = "{}";
+        let creator = "tester";
+        let created_ns = 42;
+
+        // First allocation lands on the nonce-0 candidate at the base length.
+        let first = alloc_node_id(&tx, content, creator, created_ns).unwrap();
+        assert_eq!(first, node_id(content, creator, created_ns, 0, 3));
+        tx.execute(
+            "INSERT INTO nodes(id, graph_id, content, status, created_at)
+             VALUES (?1, 'g', ?2, 'open', 0)",
+            params![first.as_str(), content],
+        )
+        .unwrap();
+
+        // Same inputs: nonce 0 collides, so the loop advances to nonce 1.
+        let second = alloc_node_id(&tx, content, creator, created_ns).unwrap();
+        assert_ne!(first, second, "nonce loop must skip the taken id");
+        assert_eq!(second, node_id(content, creator, created_ns, 1, 3));
+
+        tx.commit().unwrap();
+    }
+}
