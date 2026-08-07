@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/cog-core",
+    "crates/cog-store",
     "crates/cog-cli",
 ]
 
@@ -18,3 +19,4 @@ serde_json = "1"
 sha2 = "0.10"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
