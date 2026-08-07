@@ -103,6 +103,13 @@ pub enum GraphCmd {
     Edges { id: String },
     /// Read a graph's log.
     Log { id: String },
+    /// Render a graph as text (ascii by default, or mermaid). Prints the raw
+    /// diagram, not JSON, so it can be piped.
+    Render {
+        id: String,
+        #[arg(long)]
+        mermaid: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -365,6 +372,10 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
         }
         GraphCmd::Edges { id } => get(format!("/v1/graph/{id}/edges")),
         GraphCmd::Log { id } => get(format!("/v1/graph/{id}/log")),
+        GraphCmd::Render { id, mermaid } => {
+            let mode = if *mermaid { "mermaid" } else { "ascii" };
+            get(format!("/v1/graph/{id}/render?mode={mode}"))
+        }
     };
     Ok(req)
 }
@@ -406,6 +417,28 @@ fn build_edge(cmd: &EdgeCmd) -> Request {
     }
 }
 
+/// Whether a command's successful response is printed raw (its `text` field)
+/// rather than as verbatim JSON. Only `graph render` is raw, so its diagram can
+/// be piped or pasted into a viewer.
+fn is_render(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Graph {
+            cmd: GraphCmd::Render { .. }
+        }
+    )
+}
+
+/// Extract the raw `text` field from a render response body (`{"mode","text"}`).
+fn extract_render_text(body: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(body).context("parsing render response")?;
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .context("render response missing text field")
+}
+
 fn get(path: String) -> Request {
     Request {
         method: Method::Get,
@@ -441,6 +474,7 @@ fn execute(cli: Cli) -> Result<i32> {
     let url = resolve_url(cli.server, &config);
     let actor = resolve_actor(cli.actor, &config);
 
+    let render = is_render(&cli.command);
     let req = build_request(&cli.command)?;
     let full = format!("{}{}", url.trim_end_matches('/'), req.path);
 
@@ -464,7 +498,11 @@ fn execute(cli: Cli) -> Result<i32> {
     let status = resp.status();
     let text = resp.text().context("reading response body")?;
     if status.is_success() {
-        println!("{text}");
+        if render {
+            println!("{}", extract_render_text(&text)?);
+        } else {
+            println!("{text}");
+        }
         Ok(0)
     } else {
         eprintln!("{text}");
@@ -658,6 +696,38 @@ mod tests {
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/edge/add");
         assert_eq!(r.body.unwrap(), json!({ "graph": "g1", "from": "a", "to": "b" }));
+    }
+
+    #[test]
+    fn maps_graph_render() {
+        let ascii = req_of(&["cog", "graph", "render", "g1"]);
+        assert_eq!(ascii.method, Method::Get);
+        assert_eq!(ascii.path, "/v1/graph/g1/render?mode=ascii");
+        assert_eq!(ascii.body, None);
+
+        let mermaid = req_of(&["cog", "graph", "render", "g1", "--mermaid"]);
+        assert_eq!(mermaid.method, Method::Get);
+        assert_eq!(mermaid.path, "/v1/graph/g1/render?mode=mermaid");
+        assert_eq!(mermaid.body, None);
+    }
+
+    #[test]
+    fn render_extracts_raw_text() {
+        let body = json!({ "mode": "ascii", "text": "n1 [ready] -> n2" }).to_string();
+        assert_eq!(extract_render_text(&body).unwrap(), "n1 [ready] -> n2");
+    }
+
+    #[test]
+    fn render_missing_text_errors() {
+        assert!(extract_render_text("{\"mode\":\"ascii\"}").is_err());
+    }
+
+    #[test]
+    fn render_command_is_render_others_are_not() {
+        let render = Cli::try_parse_from(["cog", "graph", "render", "g1"]).unwrap();
+        assert!(is_render(&render.command));
+        let get = Cli::try_parse_from(["cog", "graph", "get", "g1"]).unwrap();
+        assert!(!is_render(&get.command));
     }
 
     #[test]
