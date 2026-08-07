@@ -7,6 +7,7 @@
 
 pub mod id;
 pub mod model;
+pub mod render;
 pub mod status;
 
 pub use id::{adaptive_length, graph_id, node_id, HashId};
