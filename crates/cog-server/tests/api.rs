@@ -642,7 +642,7 @@ fn events_stream_emits_initial_snapshot() {
 
     // Read the first `data:` line, parse it, then drop the connection.
     let mut reader = BufReader::new(resp);
-    let mut data = String::new();
+    let data;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).unwrap();

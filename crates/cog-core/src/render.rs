@@ -240,6 +240,7 @@ mod tests {
             content: json!({"opaque": true}),
             status,
             lease_expires_at: None,
+            output: None,
         }
     }
 

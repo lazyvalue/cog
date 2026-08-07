@@ -20,6 +20,8 @@ pub struct Node {
     /// Server wall-clock nanoseconds when the claim lease expires, or `None` when
     /// the node is not claimed.
     pub lease_expires_at: Option<i64>,
+    /// A node's result, opaque JSON attached at close; `None` until set.
+    pub output: Option<Value>,
 }
 
 /// A directional dependency: `from` must close before `to` is reachable.
