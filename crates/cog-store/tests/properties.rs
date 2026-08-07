@@ -54,7 +54,7 @@ fn build(spec: &DagSpec) -> (Store, Graph, Vec<HashId>) {
 
     let mut nodes = Vec::with_capacity(spec.n);
     for i in 0..spec.n {
-        nodes.push(s.add_node("t", &g.id, &json!({ "i": i })).unwrap().id);
+        nodes.push(s.add_node("t", &g.id, "n", &json!({ "i": i })).unwrap().id);
     }
     for &(a, b) in &spec.edges {
         if a < b {
@@ -200,7 +200,7 @@ proptest! {
         let mut s = Store::open_in_memory().unwrap();
         let g = s.create_graph("t", "g", "", None).unwrap();
         let nodes: Vec<HashId> = (0..n)
-            .map(|i| s.add_node("t", &g.id, &json!({ "i": i })).unwrap().id)
+            .map(|i| s.add_node("t", &g.id, "n", &json!({ "i": i })).unwrap().id)
             .collect();
 
         let mut accepted: HashSet<(usize, usize)> = HashSet::new();

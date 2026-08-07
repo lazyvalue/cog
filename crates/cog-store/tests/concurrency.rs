@@ -22,7 +22,7 @@ fn exactly_one_of_many_claims_wins_and_none_hit_sqlite_busy() {
     let node_id = {
         let mut s = Store::open(&path).unwrap();
         let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-        s.add_node(ACTOR, &g.id, &json!({"n": "contended"})).unwrap().id
+        s.add_node(ACTOR, &g.id, "n", &json!({"n": "contended"})).unwrap().id
     };
 
     // All threads open their own Store on the same file and race to claim, released
@@ -74,7 +74,7 @@ fn concurrent_add_node_all_succeed_with_distinct_ids() {
             thread::spawn(move || {
                 let mut s = Store::open(&path).unwrap();
                 barrier.wait();
-                s.add_node(&format!("agent-{i}"), &graph, &json!({"i": i}))
+                s.add_node(&format!("agent-{i}"), &graph, "n", &json!({"i": i}))
             })
         })
         .collect();

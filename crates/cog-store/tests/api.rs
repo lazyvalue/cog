@@ -41,7 +41,7 @@ fn new_graph_is_not_a_prototype() {
 fn readiness_flows_along_a_chain_to_completion() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({"t": "a"})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({"t": "a"})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
     // a is a root and ready; omega waits on a.
@@ -66,7 +66,7 @@ fn readiness_flows_along_a_chain_to_completion() {
 fn double_claim_loses() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
 
     s.claim(ACTOR, &a.id).unwrap();
     match s.claim(ACTOR, &a.id) {
@@ -79,7 +79,7 @@ fn double_claim_loses() {
 fn failure_unblocks_successors_like_done() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
     s.close(ACTOR, &a.id, Status::Failed).unwrap();
@@ -93,7 +93,7 @@ fn failure_unblocks_successors_like_done() {
 fn reopen_regresses_downstream_readiness() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
     s.close(ACTOR, &a.id, Status::Done).unwrap();
@@ -110,8 +110,8 @@ fn reopen_regresses_downstream_readiness() {
 fn cycles_are_rejected() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({"n": "a"})).unwrap();
-    let b = s.add_node(ACTOR, &g.id, &json!({"n": "b"})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "n", &json!({"n": "b"})).unwrap();
 
     s.add_edge(ACTOR, &g.id, &a.id, &b.id).unwrap();
     assert!(matches!(
@@ -128,7 +128,7 @@ fn cycles_are_rejected() {
 fn omega_has_no_outgoing_edges() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     assert!(matches!(
         s.add_edge(ACTOR, &g.id, &g.omega, &a.id),
         Err(Error::Conflict(_))
@@ -140,7 +140,7 @@ fn islands_are_separate_from_the_primary_axis() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     // An island: a node with no path to omega.
-    let orphan = s.add_node(ACTOR, &g.id, &json!({"n": "orphan"})).unwrap();
+    let orphan = s.add_node(ACTOR, &g.id, "n", &json!({"n": "orphan"})).unwrap();
 
     assert_eq!(s.islands(&g.id).unwrap(), vec![orphan.id.clone()]);
     assert!(!s.is_ready(&orphan.id).unwrap(), "islands are never ready");
@@ -156,7 +156,7 @@ fn islands_are_separate_from_the_primary_axis() {
 fn claimed_node_cannot_be_removed() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
 
     s.claim(ACTOR, &a.id).unwrap();
     assert!(matches!(
@@ -177,13 +177,13 @@ fn sealing_blocks_mutation_but_allows_unseal() {
 
     s.seal(ACTOR, &g.id).unwrap();
     assert!(matches!(
-        s.add_node(ACTOR, &g.id, &json!({})),
+        s.add_node(ACTOR, &g.id, "n", &json!({})),
         Err(Error::Sealed)
     ));
     assert!(s.graph_state(&g.id).unwrap().unwrap().sealed);
 
     s.unseal(ACTOR, &g.id).unwrap();
-    s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
 }
 
 #[test]
@@ -217,8 +217,8 @@ fn clone_copies_non_omega_nodes_and_internal_edges() {
     let mut s = store();
     // Source prototype: a → b, plus omega (never copied).
     let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
-    let a = s.add_node(ACTOR, &src.id, &json!({"n": "a"})).unwrap();
-    let b = s.add_node(ACTOR, &src.id, &json!({"n": "b"})).unwrap();
+    let a = s.add_node(ACTOR, &src.id, "n", &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &src.id, "n", &json!({"n": "b"})).unwrap();
     s.add_edge(ACTOR, &src.id, &a.id, &b.id).unwrap();
     s.add_edge(ACTOR, &src.id, &b.id, &src.omega).unwrap();
     s.mark_prototype(ACTOR, &src.id).unwrap();
@@ -253,10 +253,34 @@ fn clone_copies_non_omega_nodes_and_internal_edges() {
 }
 
 #[test]
+fn node_name_round_trips_and_omega_and_clone_carry_it() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    // A node's name round-trips through get_node.
+    let a = s.add_node(ACTOR, &g.id, "step-a", &json!({})).unwrap();
+    assert_eq!(a.name, "step-a");
+    assert_eq!(s.get_node(&a.id).unwrap().unwrap().name, "step-a");
+
+    // The omega node is named "omega".
+    assert_eq!(s.get_node(&g.omega).unwrap().unwrap().name, "omega");
+
+    // A cloned node keeps the source node's name.
+    let proto = s.create_graph(ACTOR, "proto", "", None).unwrap();
+    let src = s.add_node(ACTOR, &proto.id, "keep-me", &json!({})).unwrap();
+    s.add_edge(ACTOR, &proto.id, &src.id, &proto.omega).unwrap();
+    s.mark_prototype(ACTOR, &proto.id).unwrap();
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+    let mapping = s.clone(ACTOR, &proto.id, &tgt.id).unwrap();
+    let (_, cloned) = mapping.into_iter().next().unwrap();
+    assert_eq!(s.get_node(&cloned).unwrap().unwrap().name, "keep-me");
+}
+
+#[test]
 fn cloned_sinks_are_islands_until_wired() {
     let mut s = store();
     let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
-    let sink = s.add_node(ACTOR, &src.id, &json!({"n": "sink"})).unwrap();
+    let sink = s.add_node(ACTOR, &src.id, "n", &json!({"n": "sink"})).unwrap();
     s.add_edge(ACTOR, &src.id, &sink.id, &src.omega).unwrap();
     s.mark_prototype(ACTOR, &src.id).unwrap();
 
@@ -330,7 +354,7 @@ fn clone_of_an_empty_prototype_is_a_no_op_with_one_log_event() {
 fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
     s.claim(ACTOR, &a.id).unwrap();
 
@@ -373,8 +397,8 @@ fn discovery_reads_list_graphs_and_nodes() {
     let mut s = store();
     let g1 = s.create_graph(ACTOR, "one", "", None).unwrap();
     let g2 = s.create_graph(ACTOR, "two", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g1.id, &json!({"n": "a"})).unwrap();
-    let b = s.add_node(ACTOR, &g1.id, &json!({"n": "b"})).unwrap();
+    let a = s.add_node(ACTOR, &g1.id, "n", &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &g1.id, "n", &json!({"n": "b"})).unwrap();
     s.tombstone_node(ACTOR, &b.id).unwrap();
 
     let graph_ids: Vec<_> = s.list_graphs().unwrap().into_iter().map(|g| g.id).collect();
@@ -404,7 +428,7 @@ fn discovery_reads_list_graphs_and_nodes() {
 fn same_content_nodes_get_distinct_ids() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, &json!({"same": true})).unwrap();
-    let b = s.add_node(ACTOR, &g.id, &json!({"same": true})).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({"same": true})).unwrap();
+    let b = s.add_node(ACTOR, &g.id, "n", &json!({"same": true})).unwrap();
     assert_ne!(a.id, b.id);
 }

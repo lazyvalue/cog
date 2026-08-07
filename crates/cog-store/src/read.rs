@@ -35,21 +35,22 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, content, status FROM nodes WHERE id = ?1",
+                "SELECT id, name, content, status FROM nodes WHERE id = ?1",
                 params![id.as_str()],
                 |r| {
                     let id: String = r.get(0)?;
-                    let content: String = r.get(1)?;
-                    let status: String = r.get(2)?;
-                    Ok((id, content, status))
+                    let name: String = r.get(1)?;
+                    let content: String = r.get(2)?;
+                    let status: String = r.get(3)?;
+                    Ok((id, name, content, status))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((id, content, status)) => Ok(Some(Node {
+            Some((id, name, content, status)) => Ok(Some(Node {
                 id: HashId::from_stored(id),
-                name: String::new(),
+                name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
             })),
@@ -77,9 +78,9 @@ impl Store {
     /// A graph's nodes. Tombstoned nodes are excluded unless `include_tombstoned`.
     pub fn list_nodes(&self, graph: &HashId, include_tombstoned: bool) -> Result<Vec<Node>> {
         let sql = if include_tombstoned {
-            "SELECT id, content, status FROM nodes WHERE graph_id = ?1 ORDER BY created_at"
+            "SELECT id, name, content, status FROM nodes WHERE graph_id = ?1 ORDER BY created_at"
         } else {
-            "SELECT id, content, status FROM nodes WHERE graph_id = ?1 AND tombstoned = 0
+            "SELECT id, name, content, status FROM nodes WHERE graph_id = ?1 AND tombstoned = 0
              ORDER BY created_at"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -88,14 +89,15 @@ impl Store {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, content, status) = row?;
+            let (id, name, content, status) = row?;
             out.push(Node {
                 id: HashId::from_stored(id),
-                name: String::new(),
+                name,
                 content: serde_json::from_str(&content)?,
                 status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
             });

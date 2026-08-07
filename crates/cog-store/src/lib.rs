@@ -19,6 +19,7 @@ mod read;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_prototype.sql"),
+    include_str!("../migrations/0003_node_name.sql"),
 ];
 
 /// A handle to an open cog database.

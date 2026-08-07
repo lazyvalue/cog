@@ -37,8 +37,8 @@ impl Store {
             params![gid.as_str(), name, description, oid.as_str(), at],
         )?;
         tx.execute(
-            "INSERT INTO nodes(id, graph_id, content, status, tombstoned, created_at)
-             VALUES (?1, ?2, ?3, 'open', 0, ?4)",
+            "INSERT INTO nodes(id, graph_id, name, content, status, tombstoned, created_at)
+             VALUES (?1, ?2, 'omega', ?3, 'open', 0, ?4)",
             params![oid.as_str(), gid.as_str(), omega_str, at],
         )?;
         append_log(&tx, "graph", gid.as_str(), at, "graph_created", &json!({"actor": actor}))?;
@@ -188,24 +188,28 @@ impl Store {
 
         // Copy the source's live, non-omega nodes as fresh open nodes. No
         // per-node log event: the single clone event below carries the mapping.
-        let source_nodes: Vec<(String, String)> = {
+        let source_nodes: Vec<(String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, content FROM nodes
+                "SELECT id, name, content FROM nodes
                  WHERE graph_id = ?1 AND tombstoned = 0 AND id <> ?2",
             )?;
             let rows = stmt.query_map(params![source.as_str(), source_omega], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let mut mapping: Vec<(HashId, HashId)> = Vec::with_capacity(source_nodes.len());
-        for (src_id, content) in source_nodes {
+        for (src_id, name, content) in source_nodes {
             let new_id = alloc_node_id(&tx, &content, actor, now_ns())?;
             tx.execute(
-                "INSERT INTO nodes(id, graph_id, content, status, tombstoned, created_at)
-                 VALUES (?1, ?2, ?3, 'open', 0, ?4)",
-                params![new_id.as_str(), target.as_str(), content, at],
+                "INSERT INTO nodes(id, graph_id, name, content, status, tombstoned, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 0, ?5)",
+                params![new_id.as_str(), target.as_str(), name, content, at],
             )?;
             mapping.push((HashId::from_stored(src_id), new_id));
         }
@@ -260,16 +264,22 @@ impl Store {
     }
 
     /// Add a node to a graph. Starts `open`.
-    pub fn add_node(&mut self, actor: &str, graph: &HashId, content: &Value) -> Result<Node> {
+    pub fn add_node(
+        &mut self,
+        actor: &str,
+        graph: &HashId,
+        name: &str,
+        content: &Value,
+    ) -> Result<Node> {
         let at = now_ns();
         let content_str = serde_json::to_string(content)?;
         let tx = self.write_tx()?;
         ensure_not_sealed(&tx, graph.as_str())?;
         let nid = alloc_node_id(&tx, &content_str, actor, at)?;
         tx.execute(
-            "INSERT INTO nodes(id, graph_id, content, status, tombstoned, created_at)
-             VALUES (?1, ?2, ?3, 'open', 0, ?4)",
-            params![nid.as_str(), graph.as_str(), content_str, at],
+            "INSERT INTO nodes(id, graph_id, name, content, status, tombstoned, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', 0, ?5)",
+            params![nid.as_str(), graph.as_str(), name, content_str, at],
         )?;
         append_log(
             &tx,
@@ -282,7 +292,7 @@ impl Store {
         tx.commit()?;
         Ok(Node {
             id: nid,
-            name: String::new(),
+            name: name.to_string(),
             content: content.clone(),
             status: Status::Open,
         })
