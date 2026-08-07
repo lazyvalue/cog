@@ -104,6 +104,15 @@ Write declaratively: describe what the system *is* or *will be*, not implementat
 
 Use status markers (`SHIPPED`, `ACTIVE`, `DRAFT`) so a reader knows what is built versus proposed.
 
+## Run design reviews
+
+Once the spec is written, spawn both reviewers in parallel via the Agent tool before handing off:
+
+- Correctness: [adversarial-review.md](adversarial-review.md)
+- Architecture: [architecture-review.md](architecture-review.md)
+
+Inline the drafted spec text in each prompt — a reviewer may resolve repo paths against a different checkout — and pass committed cross-references (other specs, ADRs) as paths. Return both reviews to the user **verbatim and labeled**. Do not silently adjudicate or revise from them; the user triages what to act on. Skip the reviews only when the user explicitly asks to.
+
 ## Output paths
 
 - Subsystem overview: `docs/specs/{subsystem}/spec-{subsystem}.md`
@@ -119,5 +128,3 @@ For a new subsystem, add it to `CLAUDE.md`. For an existing subject, edit the au
 - Do not invent requirements; surface missing decisions instead.
 - No duplication: reference `DOMAIN.md` terms and existing specs/ADRs rather than restating them.
 - Do not act on the design until the user confirms shared understanding.
-
-<!-- Reviewer sub-agents adversarial-review.md and architecture-review.md live in this directory but are not wired into the flow yet. -->

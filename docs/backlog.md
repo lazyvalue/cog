@@ -17,8 +17,9 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 
 ## Notes
 
-- `spec-server` is `DRAFT`; the two design reviewers are still unwired, so it has
-  had only inline self-review.
+- The two `/spec` design reviewers (adversarial + architecture) are now wired into
+  the skill. The four existing specs were written before that and had inline
+  self-review only; re-review them if revisited.
 - **Prototypes** — `DEFERRED` — parameterized, repeatable definitions that
   instantiate into graphs; where "deviation from plan" comparison lives.
 - **id human-facing prefix** — `DEFERRED` — currently empty; decide a scheme.
