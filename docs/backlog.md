@@ -19,8 +19,9 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
   ascii is a dependency-tree drawing). Built autonomously via `/plan` →
   `/implement`; verified live.
 - **Ergonomics** — `spec-ergonomics` ACTIVE: mandatory node **names** (shown in
-  render), **`claim-next`** dispatch primitive, **`--field`** extraction, one-call
-  **import**. The four dogfooding gaps, closed. Verified end to end.
+  render), **`claim-next`** dispatch primitive (with **`--wait`** long-poll),
+  **`--field`** extraction, one-call **import**. The four dogfooding gaps, closed;
+  `claim-next --wait` makes cog a real work queue. Verified end to end.
 
 ## Open
 
