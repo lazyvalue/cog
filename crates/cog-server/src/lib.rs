@@ -43,6 +43,7 @@ pub fn build_app(state: SharedStore) -> Router {
         .route("/v1/graph/unseal", post(graph_unseal))
         .route("/v1/graph/prototype", post(graph_prototype))
         .route("/v1/graph/unprototype", post(graph_unprototype))
+        .route("/v1/graph/clone", post(graph_clone))
         .route("/v1/node/add", post(node_add))
         .route("/v1/node/edit", post(node_edit))
         .route("/v1/node/remove", post(node_remove))
@@ -195,6 +196,12 @@ struct GraphRef {
 }
 
 #[derive(Deserialize)]
+struct GraphClone {
+    source: HashId,
+    target: HashId,
+}
+
+#[derive(Deserialize)]
 struct NodeAdd {
     graph: HashId,
     content: Value,
@@ -283,6 +290,17 @@ async fn graph_unprototype(State(state): State<SharedStore>, headers: HeaderMap,
     let req: GraphRef = parse(&body)?;
     lock(&state).unmark_prototype(&actor, &req.id)?;
     Ok(ok())
+}
+
+async fn graph_clone(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphClone = parse(&body)?;
+    let mapping = lock(&state).clone(&actor, &req.source, &req.target)?;
+    let map: serde_json::Map<String, Value> = mapping
+        .into_iter()
+        .map(|(src, new)| (src.as_str().to_string(), Value::from(new.as_str())))
+        .collect();
+    Ok(Json(Value::Object(map)).into_response())
 }
 
 async fn node_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {

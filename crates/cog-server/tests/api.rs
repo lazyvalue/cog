@@ -189,6 +189,83 @@ fn cycle_is_unprocessable() {
 }
 
 #[test]
+fn clone_copies_prototype_nodes_into_target() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    // Source graph with one non-omega node, marked a prototype.
+    let source: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "src", "description": "d"}))
+        .json()
+        .unwrap();
+    let sid = source["id"].as_str().unwrap().to_string();
+    post(&client, &base, "/v1/node/add", "a", json!({"graph": sid, "content": {"task": 1}}));
+    let resp = post(&client, &base, "/v1/graph/prototype", "a", json!({"id": sid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Target graph starts with just its omega.
+    let target: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "dst", "description": "d"}))
+        .json()
+        .unwrap();
+    let tid = target["id"].as_str().unwrap().to_string();
+    let omega = target["omega"].as_str().unwrap().to_string();
+
+    // Clone the prototype into the target: 200 with a mapping of length 1.
+    let resp = post(&client, &base, "/v1/graph/clone", "a", json!({"source": sid, "target": tid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mapping: Value = resp.json().unwrap();
+    let mapping = mapping.as_object().expect("mapping should be a JSON object");
+    assert_eq!(mapping.len(), 1, "one non-omega node cloned");
+
+    // The target now has its omega plus the one cloned node.
+    let nodes: Vec<Value> = client
+        .get(format!("{base}/v1/graph/{tid}/nodes"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(nodes.len(), 2, "target has omega plus the cloned node");
+    let new_id = mapping.values().next().unwrap().as_str().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["id"] == new_id),
+        "the cloned node id should appear in the target's nodes"
+    );
+    assert!(
+        nodes.iter().any(|n| n["id"] == omega),
+        "the target omega should still be present"
+    );
+}
+
+#[test]
+fn clone_non_prototype_conflicts() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let source: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "src", "description": "d"}))
+        .json()
+        .unwrap();
+    let sid = source["id"].as_str().unwrap().to_string();
+    let target: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "dst", "description": "d"}))
+        .json()
+        .unwrap();
+    let tid = target["id"].as_str().unwrap().to_string();
+
+    // Source is not a prototype: clone is rejected.
+    let resp = post(&client, &base, "/v1/graph/clone", "a", json!({"source": sid, "target": tid}));
+    assert_error(resp, StatusCode::CONFLICT, "conflict");
+}
+
+#[test]
+fn clone_without_actor_is_rejected() {
+    let base = spawn_server();
+    let resp = Client::new()
+        .post(format!("{base}/v1/graph/clone"))
+        .json(&json!({"source": "a", "target": "b"}))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
+}
+
+#[test]
 fn graphs_prototype_filter() {
     let base = spawn_server();
     let client = Client::new();
