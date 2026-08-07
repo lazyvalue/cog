@@ -114,10 +114,9 @@ bind to it later.
   its omega node), edit graph name/description, seal, unseal; add node, edit
   content, tombstone node; add edge (cycle-checked), tombstone edge; claim,
   release, close (with a `closed` inhabitant), reopen.
-- **Base reads**: get graph, get node, list edges, read a node or graph log.
-  `DRAFT` (pending implementation): `list_graphs` (all graphs) and `list_nodes`
-  (a graph's nodes, tombstoned excluded by default) — the discovery reads
-  `spec-server` needs so ids are not lost.
+- **Base reads**: get graph, get node, list edges, read a node or graph log,
+  `list_graphs` (all graphs), and `list_nodes` (a graph's nodes, tombstoned
+  excluded by default) — the discovery reads so ids are not lost.
 - **Derived reads** (from the views): node readiness, the ready set, graph status
   and islands indicator, the island set.
 

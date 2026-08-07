@@ -205,6 +205,38 @@ fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
 }
 
 #[test]
+fn discovery_reads_list_graphs_and_nodes() {
+    let mut s = store();
+    let g1 = s.create_graph(ACTOR, "one", "", None).unwrap();
+    let g2 = s.create_graph(ACTOR, "two", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g1.id, &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &g1.id, &json!({"n": "b"})).unwrap();
+    s.tombstone_node(ACTOR, &b.id).unwrap();
+
+    let graph_ids: Vec<_> = s.list_graphs().unwrap().into_iter().map(|g| g.id).collect();
+    assert!(graph_ids.contains(&g1.id) && graph_ids.contains(&g2.id));
+
+    // g1 has omega + a + (tombstoned b). Default excludes b.
+    let active: Vec<_> = s
+        .list_nodes(&g1.id, false)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(active.contains(&g1.omega) && active.contains(&a.id));
+    assert!(!active.contains(&b.id));
+
+    // With the flag, the tombstoned node reappears.
+    let all: Vec<_> = s
+        .list_nodes(&g1.id, true)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(all.contains(&b.id));
+}
+
+#[test]
 fn same_content_nodes_get_distinct_ids() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();

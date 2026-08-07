@@ -54,6 +54,51 @@ impl Store {
         }
     }
 
+    /// Every graph, so ids stay discoverable.
+    pub fn list_graphs(&self) -> Result<Vec<Graph>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, description, omega_node_id, sealed FROM graphs ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Graph {
+                id: HashId::from_stored(r.get::<_, String>(0)?),
+                name: r.get(1)?,
+                description: r.get(2)?,
+                omega: HashId::from_stored(r.get::<_, String>(3)?),
+                sealed: r.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// A graph's nodes. Tombstoned nodes are excluded unless `include_tombstoned`.
+    pub fn list_nodes(&self, graph: &HashId, include_tombstoned: bool) -> Result<Vec<Node>> {
+        let sql = if include_tombstoned {
+            "SELECT id, content, status FROM nodes WHERE graph_id = ?1 ORDER BY created_at"
+        } else {
+            "SELECT id, content, status FROM nodes WHERE graph_id = ?1 AND tombstoned = 0
+             ORDER BY created_at"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![graph.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, content, status) = row?;
+            out.push(Node {
+                id: HashId::from_stored(id),
+                content: serde_json::from_str(&content)?,
+                status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Active (non-tombstoned) edges of a graph.
     pub fn list_edges(&self, graph: &HashId) -> Result<Vec<Edge>> {
         let mut stmt = self.conn.prepare(
