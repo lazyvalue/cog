@@ -11,9 +11,14 @@ omega node. Mutable.
 _Avoid_: workflow, plan, DAG, epic
 
 **Node**:
-A single unit of work in a graph, carrying content, an append-only log, and a
-status.
+A single unit of work in a graph, carrying a name, content, an append-only log,
+and a status.
 _Avoid_: task, step, item, issue, ticket
+
+**Name**:
+A node's mandatory human-readable label, for display and reference by people. Not
+interpreted by cog and distinct from opaque content; not an identifier.
+_Avoid_: title, handle, key
 
 **Edge**:
 A directional dependency from one node to another. Untyped.
