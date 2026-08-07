@@ -213,6 +213,120 @@ fn marking_prototype_is_exempt_from_the_sealed_guard() {
 }
 
 #[test]
+fn clone_copies_non_omega_nodes_and_internal_edges() {
+    let mut s = store();
+    // Source prototype: a → b, plus omega (never copied).
+    let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
+    let a = s.add_node(ACTOR, &src.id, &json!({"n": "a"})).unwrap();
+    let b = s.add_node(ACTOR, &src.id, &json!({"n": "b"})).unwrap();
+    s.add_edge(ACTOR, &src.id, &a.id, &b.id).unwrap();
+    s.add_edge(ACTOR, &src.id, &b.id, &src.omega).unwrap();
+    s.mark_prototype(ACTOR, &src.id).unwrap();
+
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+    let mapping = s.clone(ACTOR, &src.id, &tgt.id).unwrap();
+
+    // Two non-omega nodes copied; the source omega is not in the mapping.
+    assert_eq!(mapping.len(), 2);
+    let sources: Vec<_> = mapping.iter().map(|(sid, _)| sid.clone()).collect();
+    assert!(sources.contains(&a.id) && sources.contains(&b.id));
+    assert!(!sources.contains(&src.omega));
+
+    // The new nodes are fresh ids, live in the target, and open.
+    for (sid, nid) in &mapping {
+        assert_ne!(sid, nid, "cloned node gets a fresh id");
+        let n = s.get_node(nid).unwrap().unwrap();
+        assert_eq!(n.status, Status::Open);
+    }
+    let target_nodes: Vec<_> = s
+        .list_nodes(&tgt.id, false)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    for (_, nid) in &mapping {
+        assert!(target_nodes.contains(nid));
+    }
+
+    // The one internal edge (a→b) is copied; the b→omega edge is not.
+    assert_eq!(s.list_edges(&tgt.id).unwrap().len(), 1);
+}
+
+#[test]
+fn cloned_sinks_are_islands_until_wired() {
+    let mut s = store();
+    let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
+    let sink = s.add_node(ACTOR, &src.id, &json!({"n": "sink"})).unwrap();
+    s.add_edge(ACTOR, &src.id, &sink.id, &src.omega).unwrap();
+    s.mark_prototype(ACTOR, &src.id).unwrap();
+
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+    let mapping = s.clone(ACTOR, &src.id, &tgt.id).unwrap();
+    let (_, cloned_sink) = mapping.into_iter().next().unwrap();
+
+    // No path to the target omega: the cloned sink is an island and not ready.
+    assert!(s.islands(&tgt.id).unwrap().contains(&cloned_sink));
+    assert!(!s.is_ready(&cloned_sink).unwrap());
+
+    // Wiring it to the target omega removes it from the islands.
+    s.add_edge(ACTOR, &tgt.id, &cloned_sink, &tgt.omega).unwrap();
+    assert!(!s.islands(&tgt.id).unwrap().contains(&cloned_sink));
+}
+
+#[test]
+fn clone_rejects_a_non_prototype_source() {
+    let mut s = store();
+    let src = s.create_graph(ACTOR, "plain", "", None).unwrap();
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+    assert!(matches!(
+        s.clone(ACTOR, &src.id, &tgt.id),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn clone_rejects_a_sealed_target() {
+    let mut s = store();
+    let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
+    s.mark_prototype(ACTOR, &src.id).unwrap();
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+    s.seal(ACTOR, &tgt.id).unwrap();
+    assert!(matches!(
+        s.clone(ACTOR, &src.id, &tgt.id),
+        Err(Error::Sealed)
+    ));
+}
+
+#[test]
+fn clone_rejects_source_equal_to_target() {
+    let mut s = store();
+    let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
+    s.mark_prototype(ACTOR, &src.id).unwrap();
+    assert!(matches!(
+        s.clone(ACTOR, &src.id, &src.id),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn clone_of_an_empty_prototype_is_a_no_op_with_one_log_event() {
+    let mut s = store();
+    // A prototype with only its omega.
+    let src = s.create_graph(ACTOR, "empty", "", None).unwrap();
+    s.mark_prototype(ACTOR, &src.id).unwrap();
+    let tgt = s.create_graph(ACTOR, "tgt", "", None).unwrap();
+
+    let before = s.graph_log(&tgt.id).unwrap().len();
+    let mapping = s.clone(ACTOR, &src.id, &tgt.id).unwrap();
+    assert!(mapping.is_empty());
+
+    let log = s.graph_log(&tgt.id).unwrap();
+    let clone_events: Vec<_> = log.iter().filter(|e| e.kind == "clone").collect();
+    assert_eq!(clone_events.len(), 1);
+    assert_eq!(log.len(), before + 1, "clone appends exactly one event");
+}
+
+#[test]
 fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();

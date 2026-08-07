@@ -140,6 +140,125 @@ impl Store {
         Ok(())
     }
 
+    /// Clone a prototype's non-omega nodes and internal edges into an unsealed
+    /// target as fresh `open` nodes (spec-prototypes). Returns the source→new id
+    /// mapping. The cloned sinks are islands until wired to the target omega by
+    /// ordinary edge mutations. One `clone` graph-log event is appended to the
+    /// target — the sole multi-structural log entry (ADR-0002 exception).
+    pub fn clone(
+        &mut self,
+        actor: &str,
+        source: &HashId,
+        target: &HashId,
+    ) -> Result<Vec<(HashId, HashId)>> {
+        let at = now_ns();
+        let tx = self.write_tx()?;
+
+        // Source must exist and be a prototype.
+        let source_prototype: Option<i64> = tx
+            .query_row(
+                "SELECT prototype FROM graphs WHERE id = ?1",
+                params![source.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match source_prototype {
+            None => return Err(Error::NotFound("graph")),
+            Some(0) => return Err(Error::Conflict("source is not a prototype")),
+            Some(_) => {}
+        }
+
+        // Target must exist and not be sealed.
+        ensure_not_sealed(&tx, target.as_str())?;
+
+        if source == target {
+            return Err(Error::Conflict("cannot clone a graph into itself"));
+        }
+
+        let source_omega: String = tx.query_row(
+            "SELECT omega_node_id FROM graphs WHERE id = ?1",
+            params![source.as_str()],
+            |r| r.get(0),
+        )?;
+        let _target_omega: String = tx.query_row(
+            "SELECT omega_node_id FROM graphs WHERE id = ?1",
+            params![target.as_str()],
+            |r| r.get(0),
+        )?;
+
+        // Copy the source's live, non-omega nodes as fresh open nodes. No
+        // per-node log event: the single clone event below carries the mapping.
+        let source_nodes: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, content FROM nodes
+                 WHERE graph_id = ?1 AND tombstoned = 0 AND id <> ?2",
+            )?;
+            let rows = stmt.query_map(params![source.as_str(), source_omega], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut mapping: Vec<(HashId, HashId)> = Vec::with_capacity(source_nodes.len());
+        for (src_id, content) in source_nodes {
+            let new_id = alloc_node_id(&tx, &content, actor, now_ns())?;
+            tx.execute(
+                "INSERT INTO nodes(id, graph_id, content, status, tombstoned, created_at)
+                 VALUES (?1, ?2, ?3, 'open', 0, ?4)",
+                params![new_id.as_str(), target.as_str(), content, at],
+            )?;
+            mapping.push((HashId::from_stored(src_id), new_id));
+        }
+
+        // Insert the internal edges directly between the fresh nodes, skipping the
+        // cycle check and omega-outgoing guard: the copied subgraph is acyclic by
+        // construction (spec-prototypes).
+        let id_map: std::collections::HashMap<&str, &str> = mapping
+            .iter()
+            .map(|(s, n)| (s.as_str(), n.as_str()))
+            .collect();
+        let source_edges: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT from_id, to_id FROM edges
+                 WHERE graph_id = ?1 AND tombstoned = 0 AND from_id <> ?2 AND to_id <> ?2",
+            )?;
+            let rows = stmt.query_map(params![source.as_str(), source_omega], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (from_id, to_id) in &source_edges {
+            if let (Some(&new_from), Some(&new_to)) =
+                (id_map.get(from_id.as_str()), id_map.get(to_id.as_str()))
+            {
+                tx.execute(
+                    "INSERT INTO edges(graph_id, from_id, to_id, tombstoned) VALUES (?1, ?2, ?3, 0)",
+                    params![target.as_str(), new_from, new_to],
+                )?;
+            }
+        }
+
+        // One graph-log event on the target, carrying the source→new id mapping.
+        let mut mapping_data = serde_json::Map::new();
+        for (src_id, new_id) in &mapping {
+            mapping_data.insert(src_id.as_str().to_string(), Value::from(new_id.as_str()));
+        }
+        append_log(
+            &tx,
+            "graph",
+            target.as_str(),
+            at,
+            "clone",
+            &json!({
+                "actor": actor,
+                "source": source.as_str(),
+                "mapping": Value::Object(mapping_data),
+            }),
+        )?;
+        tx.commit()?;
+        Ok(mapping)
+    }
+
     /// Add a node to a graph. Starts `open`.
     pub fn add_node(&mut self, actor: &str, graph: &HashId, content: &Value) -> Result<Node> {
         let at = now_ns();
