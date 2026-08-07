@@ -62,7 +62,7 @@ pub fn render(graph: &Graph, nodes: &[Node], edges: &[Edge], mode: Mode) -> Stri
     let omega = graph.omega.as_str();
 
     match mode {
-        Mode::Ascii => to_ascii(&order, &succ, &status_of, omega),
+        Mode::Ascii => to_ascii(&succ, &status_of, omega),
         Mode::Mermaid => to_mermaid(&order, &succ, &status_of, omega),
     }
 }
@@ -109,26 +109,80 @@ fn topo_order<'a>(
     order
 }
 
+/// A top-down dependency tree: each root at the margin, children indented under
+/// their parent with `├─`/`└─`/`│` connectors. A DAG node reached by more than
+/// one parent is drawn once and shown as `(↑ seen)` afterward, so every edge is
+/// represented without redrawing subtrees. Nodes unreachable from any root (an
+/// island, or a cycle remnant) are printed as their own roots so nothing is lost.
 fn to_ascii(
-    order: &[&str],
     succ: &BTreeMap<&str, BTreeSet<&str>>,
     status_of: &BTreeMap<&str, &str>,
     omega: &str,
 ) -> String {
-    let mut out = String::from("graph (topological order)\n");
-    for &id in order {
-        let status = status_of.get(id).copied().unwrap_or("unknown");
-        let marker = if id == omega { " (omega)" } else { "" };
-        let succs: Vec<&str> =
-            succ.get(id).map(|s| s.iter().copied().collect()).unwrap_or_default();
-        let tail = if succs.is_empty() {
-            "(none)".to_string()
-        } else {
-            succs.join(", ")
-        };
-        out.push_str(&format!("{id} [{status}]{marker} -> {tail}\n"));
+    let mut has_incoming: BTreeSet<&str> = BTreeSet::new();
+    for tos in succ.values() {
+        has_incoming.extend(tos.iter().copied());
+    }
+
+    let mut out = String::from("graph (dependency tree)\n");
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+
+    // Real roots first (id order via the sorted status_of keys), then any node the
+    // roots did not reach.
+    for &id in status_of.keys() {
+        if !has_incoming.contains(id) {
+            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, omega);
+        }
+    }
+    for &id in status_of.keys() {
+        if !visited.contains(id) {
+            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, omega);
+        }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree<'a>(
+    id: &'a str,
+    prefix: &str,
+    is_last: bool,
+    is_root: bool,
+    out: &mut String,
+    visited: &mut BTreeSet<&'a str>,
+    succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    status_of: &BTreeMap<&'a str, &'a str>,
+    omega: &str,
+) {
+    let status = status_of.get(id).copied().unwrap_or("unknown");
+    let omark = if id == omega { " (omega)" } else { "" };
+    let label = format!("{id} [{status}]{omark}");
+
+    if is_root {
+        out.push_str(&label);
+        out.push('\n');
+    } else {
+        out.push_str(prefix);
+        out.push_str(if is_last { "└─ " } else { "├─ " });
+        out.push_str(&label);
+        if visited.contains(id) {
+            out.push_str(" (↑ seen)\n");
+            return;
+        }
+        out.push('\n');
+    }
+    visited.insert(id);
+
+    let children: Vec<&str> = succ.get(id).map(|s| s.iter().copied().collect()).unwrap_or_default();
+    let child_prefix = if is_root {
+        String::new()
+    } else {
+        format!("{prefix}{}", if is_last { "   " } else { "│  " })
+    };
+    let n = children.len();
+    for (i, &c) in children.iter().enumerate() {
+        walk_tree(c, &child_prefix, i + 1 == n, false, out, visited, succ, status_of, omega);
+    }
 }
 
 fn to_mermaid(
@@ -202,14 +256,15 @@ mod tests {
     }
 
     #[test]
-    fn ascii_is_topological_and_marks_omega() {
+    fn ascii_is_a_tree_and_marks_omega() {
         let (g, nodes, edges) = tiny_graph();
         let out = render(&g, &nodes, &edges, Mode::Ascii);
+        assert!(out.contains("graph (dependency tree)"));
+        assert!(out.contains("n1 [open]\n"), "root at the margin");
+        assert!(out.contains("└─ om [open] (omega)"), "omega is the indented child");
         let n1 = out.find("n1").expect("n1 present");
-        let om = out.find("om ").expect("om line present");
-        assert!(n1 < om, "root n1 must render before omega");
-        assert!(out.contains("(omega)"));
-        assert!(out.contains("-> (none)"), "omega has no successors");
+        let om = out.find("om ").expect("om present");
+        assert!(n1 < om, "root n1 renders before its child");
     }
 
     #[test]
@@ -232,7 +287,38 @@ mod tests {
         }];
         let out = render(&g, &nodes, &edges, Mode::Ascii);
         assert!(!out.contains("ghost"));
-        assert!(out.contains("n1 [open] -> (none)"));
+        // With the only edge dropped, n1 and om are both roots — no connectors.
+        assert!(out.contains("n1 [open]\n"));
+        assert!(!out.contains("└─"));
+    }
+
+    #[test]
+    fn ascii_tree_deduplicates_shared_nodes() {
+        // Diamond a -> {b, c} -> d. d (the omega) is shared by two parents, so it
+        // is drawn in full once and back-referenced once.
+        let graph = Graph {
+            id: HashId::from_stored("g"),
+            name: "d".to_string(),
+            description: String::new(),
+            omega: HashId::from_stored("d"),
+            sealed: false,
+            prototype: false,
+        };
+        let nodes = vec![
+            node("a", Status::Done),
+            node("b", Status::Done),
+            node("c", Status::Done),
+            node("d", Status::Done),
+        ];
+        let e = |f: &str, t: &str| Edge {
+            from: HashId::from_stored(f),
+            to: HashId::from_stored(t),
+        };
+        let edges = vec![e("a", "b"), e("a", "c"), e("b", "d"), e("c", "d")];
+        let out = render(&graph, &nodes, &edges, Mode::Ascii);
+        assert_eq!(out.matches("(↑ seen)").count(), 1, "shared node back-referenced once");
+        assert!(out.contains("(omega)"));
+        assert!(out.contains("├─ ") && out.contains("└─ "), "has branch connectors");
     }
 
     #[test]

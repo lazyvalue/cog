@@ -26,8 +26,12 @@ Two modes:
 
 - **mermaid** — a `graph TD` flowchart; nodes as `id["id · status"]`, edges as
   `from --> to`, the omega node marked.
-- **ascii** — nodes in a deterministic topological order, one per line, each
-  showing its id, status, and successors; the omega node marked.
+- **ascii** — a top-down dependency **tree drawing**: roots at the left margin,
+  each node's children indented beneath it with `├─` / `└─` / `│` connectors (like
+  `cargo tree`). Because a graph is a DAG, a node reached by more than one parent
+  is drawn in full at its first visit and shown as `<id> (↑ seen)` on later ones,
+  so every edge is represented without redrawing subtrees. The omega node is
+  marked.
 
 Node labels are the node id and its status only. Content is opaque (spec-graph),
 so it is never read for a label.
@@ -35,9 +39,12 @@ so it is never read for a label.
 ## Behaviors
 
 **Rendering.** `render(graph, nodes, edges, mode) -> String` is a pure function in
-`cog-core`. It excludes tombstoned nodes and their edges. Ordering is
-deterministic — topological by dependency, ties broken by id — so the same graph
-always renders identically. The omega node is marked in both modes.
+`cog-core`. The caller passes non-tombstoned nodes/edges. Output is deterministic —
+roots and children are visited in id order — so the same graph always renders
+identically. The omega node is marked in both modes. The ascii mode draws a
+dependency tree: DFS from each root (id-sorted), children indented under parents
+with box-drawing connectors, and a node already drawn elsewhere shown as a
+`(↑ seen)` back-reference instead of redrawing its subtree.
 
 **Endpoint.** `GET /v1/graph/{id}/render?mode=ascii|mermaid` (default `ascii`)
 gathers the base facts and returns `{"mode": "...", "text": "..."}`. A missing
@@ -65,8 +72,11 @@ database or HTTP.
 - Pure and stateless; deterministic output for a given graph.
 - Tombstoned nodes and their edges are excluded.
 - Content is never read (opacity preserved); labels are id + status.
-- Non-goals: 2D ascii-art layout; content-derived labels or titles; styling,
-  colors, or themes; live/animated views.
+- The ascii tree is a DAG projection: a shared node is drawn once and
+  back-referenced, not redrawn per parent.
+- Non-goals: a full node-link 2D layout with routed/crossing edges (the tree
+  projection is deliberate); content-derived labels or titles; styling, colors, or
+  themes; live/animated views.
 
 ## Revision History
 
@@ -75,3 +85,6 @@ database or HTTP.
 - 2026-08-06 — ACTIVE — implemented in `cog-core` (render module), `cogd`
   (`GET /v1/graph/{id}/render`), and `cog` (`graph render [--mermaid]`). Verified
   live.
+- 2026-08-06 — revision — the ascii mode is now a dependency-tree drawing
+  (indented `├─`/`└─`/`│` connectors, `(↑ seen)` back-references) instead of a flat
+  topological listing. Server/CLI surfaces unchanged.
