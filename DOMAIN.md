@@ -29,6 +29,15 @@ _Avoid_: lock, timeout, ttl
 A directional dependency from one node to another. Untyped.
 _Avoid_: link, arrow, relation, connection
 
+**Output**:
+A node's result, attached as opaque JSON when it closes. Read by successors as
+their inputs; cog never interprets it. Distinct from content (the node's input).
+_Avoid_: result, value, return
+
+**Inputs**:
+The outputs of a node's predecessors, gathered by following its incoming edges.
+_Avoid_: dependencies, args, upstream
+
 **Omega node**:
 The single sink node a graph completes by closing. Constructed automatically
 with the graph; may carry operator-specified content. Has no outgoing edges.
