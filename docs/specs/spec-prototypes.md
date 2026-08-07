@@ -1,6 +1,6 @@
 # spec-prototypes — reusable workflows by cloning
 
-**Status:** DRAFT
+**Status:** ACTIVE
 **Last updated:** 2026-08-06
 
 Reusable workflows in cog are ordinary graphs marked as **prototypes** and
@@ -121,3 +121,8 @@ Additions to the existing surfaces, each referencing this spec.
   license to skip cycle checks; mark/unmark exempt from the sealed guard;
   missing-target `not_found`; empty-prototype no-op-with-log; content-id caveat;
   deliberate silent-island default.
+- 2026-08-06 — ACTIVE — implemented across `cog-core` (Graph.prototype),
+  `cog-store` (migration 0002, mark/unmark, clone), `cogd`
+  (`graph/prototype`|`unprototype`|`clone`, `?prototype` filter), and `cog`
+  (matching commands). Built by dogfooding: `/plan` created a cog task graph and
+  `/implement` drove it with subagents. Verified end to end via the `cog` client.

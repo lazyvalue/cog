@@ -12,13 +12,12 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 - **Client/server** — `spec-server` + `spec-cli` ACTIVE, implemented as `cogd`
   (`cog-server`) and `cog` (`cog-cli`); discovery reads added to `cog-store`.
   Verified end to end.
+- **Prototypes** — `spec-prototypes` ACTIVE, implemented (marker + clone across
+  all crates). Built by dogfooding `/plan` → `/implement` over a cog task graph;
+  clone verified end to end.
 
 ## Open
 
-- **Implement prototypes** — `READY` — `spec-prototypes` (DRAFT, both reviewers
-  run). Add the `graphs.prototype` column + `mark_prototype`/`unmark_prototype` +
-  `clone` to `cog-store`, the endpoints to `cogd`, and the commands to `cog`;
-  `cog-core` `Graph` gains `prototype`.
 - **id human-facing prefix** — `DEFERRED` — currently empty; decide a scheme.
 - **Multi-process concurrency test** — `DEFERRED` — current test uses threads +
   separate connections, not separate OS processes.
