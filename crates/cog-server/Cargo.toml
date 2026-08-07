@@ -1,0 +1,24 @@
+[package]
+name = "cog-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cogd"
+path = "src/main.rs"
+
+[dependencies]
+cog-core.workspace = true
+cog-store.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile = "3"

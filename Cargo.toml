@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cog-core",
     "crates/cog-store",
+    "crates/cog-server",
     "crates/cog-cli",
 ]
 
@@ -14,9 +15,14 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 cog-core = { path = "crates/cog-core" }
+cog-store = { path = "crates/cog-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+kdl = "6"
