@@ -187,3 +187,26 @@ fn cycle_is_unprocessable() {
     let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": b, "to": a}));
     assert_error(resp, StatusCode::UNPROCESSABLE_ENTITY, "cycle");
 }
+
+#[test]
+fn graphs_prototype_filter() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    post(&client, &base, "/v1/graph/create", "a", json!({"name": "g1", "description": "d"}));
+    post(&client, &base, "/v1/graph/create", "a", json!({"name": "g2", "description": "d"}));
+
+    // Without the filter, both graphs come back.
+    let all: Vec<Value> = client.get(format!("{base}/v1/graphs")).send().unwrap().json().unwrap();
+    assert_eq!(all.len(), 2, "unfiltered list should return both graphs");
+
+    // With ?prototype=true, only graphs flagged as prototypes come back. No mark
+    // endpoint exists yet, so the filtered list is empty.
+    let protos: Vec<Value> = client
+        .get(format!("{base}/v1/graphs?prototype=true"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(protos.len(), 0, "prototype filter should return only prototype graphs");
+}

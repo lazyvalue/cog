@@ -228,6 +228,12 @@ struct NodesQuery {
     include_tombstoned: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct GraphsQuery {
+    #[serde(default)]
+    prototype: bool,
+}
+
 // --- Mutations ------------------------------------------------------------
 
 async fn graph_create(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
@@ -328,8 +334,11 @@ async fn edge_remove(State(state): State<SharedStore>, headers: HeaderMap, body:
 
 // --- Reads ----------------------------------------------------------------
 
-async fn graphs(State(state): State<SharedStore>) -> ApiResult {
-    let graphs = lock(&state).list_graphs()?;
+async fn graphs(State(state): State<SharedStore>, Query(q): Query<GraphsQuery>) -> ApiResult {
+    let mut graphs = lock(&state).list_graphs()?;
+    if q.prototype {
+        graphs.retain(|g| g.prototype);
+    }
     Ok(Json(graphs).into_response())
 }
 
