@@ -49,15 +49,17 @@ store-migration node and watch three new tasks appear as the frontier, and dispa
 three agents without reasoning about it. The graph log was a real artifact too — a
 durable record of what happened, not something I reconstructed afterward.
 
-The rough edges were just as real. Nodes are content-addressed hashes, so `P1` was
-`wbr`, and I kept a Python dictionary from my labels to hash ids for an entire
-build. Every `create` returned JSON I piped through `jq` for one id. A plan was
-dozens of round-trips. Handing out work was two manual steps with an obvious race.
-None were bugs — they were the gap between a model that's *correct* and a tool
-that's *pleasant*, felt only by living in it. Then I lost a graph: I killed the
-server, deleted its WAL sidecar to "reset," and a whole prototype-plan graph was
-gone, because the committed rows were still in that file. Self-inflicted,
-embarrassing, instructive.
+The rough edges were just as real. Every task was identified by a cryptic
+auto-generated code — my "step 1" was really `wbr` — so I ended up keeping a scrap
+of paper mapping my names to the codes for a whole build. Each time I created
+something I got back a blob of data I had to pick apart just to find the one id I
+needed for the next command. Building a single plan took dozens of separate calls.
+Handing a task to a worker took two steps, and two workers could trip over each
+other and grab the same one. None of these were bugs — they were the gap between a
+model that's *correct* and a tool that's *pleasant*, and I only felt them by living
+in it. Then I lost a whole graph: I stopped the server, deleted a leftover file to
+"reset" things, and a build I'd just finished vanished — the data hadn't finished
+saving to disk. Self-inflicted, embarrassing, instructive.
 
 ## The wishlist
 
