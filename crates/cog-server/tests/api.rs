@@ -193,20 +193,59 @@ fn graphs_prototype_filter() {
     let base = spawn_server();
     let client = Client::new();
 
-    post(&client, &base, "/v1/graph/create", "a", json!({"name": "g1", "description": "d"}));
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g1", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
     post(&client, &base, "/v1/graph/create", "a", json!({"name": "g2", "description": "d"}));
 
     // Without the filter, both graphs come back.
     let all: Vec<Value> = client.get(format!("{base}/v1/graphs")).send().unwrap().json().unwrap();
     assert_eq!(all.len(), 2, "unfiltered list should return both graphs");
 
-    // With ?prototype=true, only graphs flagged as prototypes come back. No mark
-    // endpoint exists yet, so the filtered list is empty.
+    // Before marking, the prototype filter is empty.
     let protos: Vec<Value> = client
         .get(format!("{base}/v1/graphs?prototype=true"))
         .send()
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(protos.len(), 0, "prototype filter should return only prototype graphs");
+    assert_eq!(protos.len(), 0, "no prototype marked yet");
+
+    // Mark the graph as a prototype; it now shows up under the filter.
+    let resp = post(&client, &base, "/v1/graph/prototype", "a", json!({"id": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["ok"], true);
+
+    let protos: Vec<Value> = client
+        .get(format!("{base}/v1/graphs?prototype=true"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(protos.len(), 1, "prototype filter should return the marked graph");
+    assert_eq!(protos[0]["id"], gid);
+
+    // Unmarking removes it from the filter again.
+    let resp = post(&client, &base, "/v1/graph/unprototype", "a", json!({"id": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["ok"], true);
+
+    let protos: Vec<Value> = client
+        .get(format!("{base}/v1/graphs?prototype=true"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(protos.len(), 0, "unmarked graph should drop out of the prototype filter");
+
+    // A mutation without the actor header is rejected.
+    let resp = client
+        .post(format!("{base}/v1/graph/prototype"))
+        .json(&json!({"id": gid}))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
 }

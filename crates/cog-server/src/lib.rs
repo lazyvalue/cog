@@ -41,6 +41,8 @@ pub fn build_app(state: SharedStore) -> Router {
         .route("/v1/graph/edit", post(graph_edit))
         .route("/v1/graph/seal", post(graph_seal))
         .route("/v1/graph/unseal", post(graph_unseal))
+        .route("/v1/graph/prototype", post(graph_prototype))
+        .route("/v1/graph/unprototype", post(graph_unprototype))
         .route("/v1/node/add", post(node_add))
         .route("/v1/node/edit", post(node_edit))
         .route("/v1/node/remove", post(node_remove))
@@ -266,6 +268,20 @@ async fn graph_unseal(State(state): State<SharedStore>, headers: HeaderMap, body
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
     lock(&state).unseal(&actor, &req.id)?;
+    Ok(ok())
+}
+
+async fn graph_prototype(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRef = parse(&body)?;
+    lock(&state).mark_prototype(&actor, &req.id)?;
+    Ok(ok())
+}
+
+async fn graph_unprototype(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRef = parse(&body)?;
+    lock(&state).unmark_prototype(&actor, &req.id)?;
     Ok(ok())
 }
 
