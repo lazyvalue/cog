@@ -24,7 +24,10 @@ building storage or the CLI on them.
 ## Stack
 
 - Rust workspace (`crates/cog-core`, `crates/cog-cli`; `cog` binary).
-- SQLite for storage (not yet scaffolded — deferred until spec'd).
+- SQLite for storage — specified in
+  [docs/specs/spec-storage.md](docs/specs/spec-storage.md) (DRAFT). The planned
+  `cog-store` crate (schema, transactional mutations, derivation views) is not yet
+  scaffolded.
 - CLI output is JSON on stdout. Input via CLI args, sometimes JSON (files, stdin).
 
 ## Workflow (docs & specs)
