@@ -158,6 +158,9 @@ pub enum NodeCmd {
         /// giving up (fractional seconds allowed).
         #[arg(long)]
         wait: Option<f64>,
+        /// Bundle the claimed node's inputs into the response ({node, inputs}).
+        #[arg(long)]
+        with_inputs: bool,
     },
     /// Release a node.
     Release { id: String },
@@ -168,11 +171,16 @@ pub enum NodeCmd {
         id: String,
         #[arg(long)]
         resolution: Resolution,
+        /// Node output: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        output: Option<String>,
     },
     /// Extend a claimed node's lease (heartbeat).
     Heartbeat { id: String },
     /// Get a node.
     Get { id: String },
+    /// Read a node's inputs (predecessors' outputs).
+    Inputs { id: String },
     /// Read a node's log.
     Log { id: String },
 }
@@ -437,10 +445,22 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
         ),
         NodeCmd::Remove { id } => post("/v1/node/remove", json!({ "node": id })),
         NodeCmd::Claim { id } => post("/v1/node/claim", json!({ "node": id })),
-        NodeCmd::ClaimNext { graph, wait } => {
-            let path = match wait {
-                Some(secs) => format!("/v1/node/claim-next?wait={secs}"),
-                None => "/v1/node/claim-next".to_owned(),
+        NodeCmd::ClaimNext {
+            graph,
+            wait,
+            with_inputs,
+        } => {
+            let mut params = Vec::new();
+            if let Some(secs) = wait {
+                params.push(format!("wait={secs}"));
+            }
+            if *with_inputs {
+                params.push("with_inputs=true".to_owned());
+            }
+            let path = if params.is_empty() {
+                "/v1/node/claim-next".to_owned()
+            } else {
+                format!("/v1/node/claim-next?{}", params.join("&"))
             };
             Request {
                 method: Method::Post,
@@ -450,12 +470,20 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
         }
         NodeCmd::Release { id } => post("/v1/node/release", json!({ "node": id })),
         NodeCmd::Reopen { id } => post("/v1/node/reopen", json!({ "node": id })),
-        NodeCmd::Close { id, resolution } => post(
-            "/v1/node/close",
-            json!({ "node": id, "resolution": resolution.as_str() }),
-        ),
+        NodeCmd::Close {
+            id,
+            resolution,
+            output,
+        } => {
+            let mut body = json!({ "node": id, "resolution": resolution.as_str() });
+            if let Some(output) = output {
+                body["output"] = resolve_json_input(output)?;
+            }
+            post("/v1/node/close", body)
+        }
         NodeCmd::Heartbeat { id } => post("/v1/node/heartbeat", json!({ "node": id })),
         NodeCmd::Get { id } => get(format!("/v1/node/{id}")),
+        NodeCmd::Inputs { id } => get(format!("/v1/node/{id}/inputs")),
         NodeCmd::Log { id } => get(format!("/v1/node/{id}/log")),
     };
     Ok(req)
@@ -1014,9 +1042,43 @@ mod tests {
     }
 
     #[test]
+    fn maps_node_close_with_output() {
+        let r = req_of(&[
+            "cog", "node", "close", "n1", "--resolution", "done", "--output", "{\"y\":2}",
+        ]);
+        assert_eq!(r.path, "/v1/node/close");
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "node": "n1", "resolution": "done", "output": { "y": 2 } })
+        );
+    }
+
+    #[test]
     fn maps_node_reads() {
         assert_eq!(req_of(&["cog", "node", "get", "n1"]).path, "/v1/node/n1");
         assert_eq!(req_of(&["cog", "node", "log", "n1"]).path, "/v1/node/n1/log");
+    }
+
+    #[test]
+    fn maps_node_inputs() {
+        let r = req_of(&["cog", "node", "inputs", "n1"]);
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.path, "/v1/node/n1/inputs");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
+    fn maps_node_claim_next_with_inputs() {
+        let r = req_of(&["cog", "node", "claim-next", "g1", "--with-inputs"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/claim-next?with_inputs=true");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
+
+        let both = req_of(&[
+            "cog", "node", "claim-next", "g1", "--wait", "30", "--with-inputs",
+        ]);
+        assert_eq!(both.path, "/v1/node/claim-next?wait=30&with_inputs=true");
+        assert_eq!(both.body.unwrap(), json!({ "graph": "g1" }));
     }
 
     #[test]
