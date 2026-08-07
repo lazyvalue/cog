@@ -44,7 +44,9 @@ pub fn build_app(state: SharedStore) -> Router {
         .route("/v1/graph/prototype", post(graph_prototype))
         .route("/v1/graph/unprototype", post(graph_unprototype))
         .route("/v1/graph/clone", post(graph_clone))
+        .route("/v1/graph/import", post(graph_import))
         .route("/v1/node/add", post(node_add))
+        .route("/v1/node/claim-next", post(node_claim_next))
         .route("/v1/node/edit", post(node_edit))
         .route("/v1/node/remove", post(node_remove))
         .route("/v1/node/claim", post(node_claim))
@@ -205,7 +207,35 @@ struct GraphClone {
 #[derive(Deserialize)]
 struct NodeAdd {
     graph: HashId,
+    name: String,
     content: Value,
+}
+
+#[derive(Deserialize)]
+struct GraphRefBody {
+    graph: HashId,
+}
+
+#[derive(Deserialize)]
+struct GraphImport {
+    name: String,
+    description: String,
+    #[serde(default)]
+    omega_content: Option<Value>,
+    nodes: Vec<ImportNode>,
+    edges: Vec<ImportEdge>,
+}
+
+#[derive(Deserialize)]
+struct ImportNode {
+    name: String,
+    content: Value,
+}
+
+#[derive(Deserialize)]
+struct ImportEdge {
+    from: String,
+    to: String,
 }
 
 #[derive(Deserialize)]
@@ -313,8 +343,41 @@ async fn graph_clone(State(state): State<SharedStore>, headers: HeaderMap, body:
 async fn node_add(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeAdd = parse(&body)?;
-    let node = lock(&state).add_node(&actor, &req.graph, &req.content)?;
+    let node = lock(&state).add_node(&actor, &req.graph, &req.name, &req.content)?;
     Ok(Json(node).into_response())
+}
+
+async fn node_claim_next(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphRefBody = parse(&body)?;
+    match lock(&state).claim_next(&actor, &req.graph)? {
+        Some(node) => Ok(Json(node).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+async fn graph_import(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphImport = parse(&body)?;
+    let nodes: Vec<(String, Value)> = req
+        .nodes
+        .into_iter()
+        .map(|n| (n.name, n.content))
+        .collect();
+    let edges: Vec<(String, String)> = req.edges.into_iter().map(|e| (e.from, e.to)).collect();
+    let (graph, ids) = lock(&state).import_graph(
+        &actor,
+        &req.name,
+        &req.description,
+        req.omega_content.as_ref(),
+        &nodes,
+        &edges,
+    )?;
+    let ids: serde_json::Map<String, Value> = ids
+        .into_iter()
+        .map(|(name, id)| (name, Value::from(id.as_str())))
+        .collect();
+    Ok(Json(json!({"graph": graph, "ids": ids})).into_response())
 }
 
 async fn node_edit(State(state): State<SharedStore>, headers: HeaderMap, body: Bytes) -> ApiResult {

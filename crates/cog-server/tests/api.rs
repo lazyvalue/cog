@@ -105,10 +105,11 @@ fn full_flow_create_add_edge_claim_close() {
     let gid = graph["id"].as_str().unwrap().to_string();
     let omega = graph["omega"].as_str().unwrap().to_string();
 
-    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"task": 1}}))
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {"task": 1}}))
         .json()
         .unwrap();
     let nid = node["id"].as_str().unwrap().to_string();
+    assert_eq!(node["name"], "task-1");
 
     // Node depends on omega: it is the ready frontier while open.
     let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": nid, "to": omega}));
@@ -156,7 +157,7 @@ fn render_returns_text_in_both_modes() {
     let gid = graph["id"].as_str().unwrap().to_string();
     let omega = graph["omega"].as_str().unwrap().to_string();
 
-    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"task": 1}}))
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {"task": 1}}))
         .json()
         .unwrap();
     let nid = node["id"].as_str().unwrap().to_string();
@@ -197,7 +198,7 @@ fn double_claim_conflicts() {
         .json()
         .unwrap();
     let gid = graph["id"].as_str().unwrap();
-    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {}}))
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "n", "content": {}}))
         .json()
         .unwrap();
     let nid = node["id"].as_str().unwrap().to_string();
@@ -217,10 +218,10 @@ fn cycle_is_unprocessable() {
         .unwrap();
     let gid = graph["id"].as_str().unwrap().to_string();
 
-    let a: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"n": "a"}}))
+    let a: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "a", "content": {"n": "a"}}))
         .json()
         .unwrap();
-    let b: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "content": {"n": "b"}}))
+    let b: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "b", "content": {"n": "b"}}))
         .json()
         .unwrap();
     let a = a["id"].as_str().unwrap().to_string();
@@ -242,7 +243,7 @@ fn clone_copies_prototype_nodes_into_target() {
         .json()
         .unwrap();
     let sid = source["id"].as_str().unwrap().to_string();
-    post(&client, &base, "/v1/node/add", "a", json!({"graph": sid, "content": {"task": 1}}));
+    post(&client, &base, "/v1/node/add", "a", json!({"graph": sid, "name": "task-1", "content": {"task": 1}}));
     let resp = post(&client, &base, "/v1/graph/prototype", "a", json!({"id": sid}));
     assert_eq!(resp.status(), StatusCode::OK);
 
@@ -369,4 +370,86 @@ fn graphs_prototype_filter() {
         .send()
         .unwrap();
     assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
+}
+
+#[test]
+fn claim_next_returns_ready_node_then_no_content() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    // One node depending on omega is the ready frontier while open.
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "task-1", "content": {"task": 1}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+    let resp = post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": nid, "to": omega}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // First claim-next: 200 with the claimed node.
+    let resp = post(&client, &base, "/v1/node/claim-next", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let claimed: Value = resp.json().unwrap();
+    assert_eq!(claimed["id"], nid);
+    assert_eq!(claimed["status"], "claimed");
+
+    // Nothing else is ready (omega waits on the still-open node): 204, empty body.
+    let resp = post(&client, &base, "/v1/node/claim-next", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.text().unwrap().is_empty(), "204 should have an empty body");
+
+    // A mutation without the actor header is rejected.
+    let resp = client
+        .post(format!("{base}/v1/node/claim-next"))
+        .json(&json!({"graph": gid}))
+        .send()
+        .unwrap();
+    assert_error(resp, StatusCode::BAD_REQUEST, "actor_required");
+}
+
+#[test]
+fn import_creates_graph_with_nodes_and_edges() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let resp = post(
+        &client,
+        &base,
+        "/v1/graph/import",
+        "a",
+        json!({
+            "name": "g",
+            "description": "d",
+            "nodes": [
+                {"name": "a", "content": {"task": "a"}},
+                {"name": "b", "content": {"task": "b"}},
+            ],
+            "edges": [
+                {"from": "a", "to": "b"},
+                {"from": "b", "to": "omega"},
+            ],
+        }),
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+
+    let gid = body["graph"]["id"].as_str().expect("graph id present").to_string();
+    assert!(body["ids"]["a"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["ids"]["b"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["ids"]["omega"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // The graph's nodes carry the imported names.
+    let nodes: Vec<Value> = client
+        .get(format!("{base}/v1/graph/{gid}/nodes"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(nodes.iter().any(|n| n["name"] == "a"), "node a present by name");
+    assert!(nodes.iter().any(|n| n["name"] == "b"), "node b present by name");
 }
