@@ -147,6 +147,132 @@ fn full_flow_create_add_edge_claim_close() {
 }
 
 #[test]
+fn close_with_output_shows_on_node() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let node: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "n", "content": {}}))
+        .json()
+        .unwrap();
+    let nid = node["id"].as_str().unwrap().to_string();
+
+    // Close with an output; the node then carries it.
+    let resp = post(&client, &base, "/v1/node/claim", "a", json!({"node": nid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post(&client, &base, "/v1/node/close", "a", json!({"node": nid, "resolution": "done", "output": {"result": 42}}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let node: Value = client.get(format!("{base}/v1/node/{nid}")).send().unwrap().json().unwrap();
+    assert_eq!(node["status"], "done");
+    assert_eq!(node["output"], json!({"result": 42}));
+}
+
+#[test]
+fn node_inputs_returns_predecessor_outputs() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    // a -> c, b -> c. Close a with an output; b stays open (null output).
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let a: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "a", "content": {}}))
+        .json()
+        .unwrap();
+    let b: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "b", "content": {}}))
+        .json()
+        .unwrap();
+    let c: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "c", "content": {}}))
+        .json()
+        .unwrap();
+    let aid = a["id"].as_str().unwrap().to_string();
+    let bid = b["id"].as_str().unwrap().to_string();
+    let cid = c["id"].as_str().unwrap().to_string();
+
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": aid, "to": cid}));
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": bid, "to": cid}));
+
+    // Close a with an output; leave b open.
+    post(&client, &base, "/v1/node/claim", "a", json!({"node": aid}));
+    let resp = post(&client, &base, "/v1/node/close", "a", json!({"node": aid, "resolution": "done", "output": {"from": "a"}}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let inputs: Vec<Value> = client
+        .get(format!("{base}/v1/node/{cid}/inputs"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(inputs.len(), 2, "c has two predecessors");
+    let a_in = inputs.iter().find(|i| i["node"] == aid).expect("a is a predecessor");
+    assert_eq!(a_in["name"], "a");
+    assert_eq!(a_in["output"], json!({"from": "a"}));
+    let b_in = inputs.iter().find(|i| i["node"] == bid).expect("b is a predecessor");
+    assert_eq!(b_in["name"], "b");
+    assert_eq!(b_in["output"], Value::Null);
+}
+
+#[test]
+fn claim_next_with_inputs_bundles_predecessor_output() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    // p -> q, p -> omega. Close p with an output; q is then the ready frontier.
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+    let omega = graph["omega"].as_str().unwrap().to_string();
+
+    let p: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "p", "content": {}}))
+        .json()
+        .unwrap();
+    let q: Value = post(&client, &base, "/v1/node/add", "a", json!({"graph": gid, "name": "q", "content": {}}))
+        .json()
+        .unwrap();
+    let pid = p["id"].as_str().unwrap().to_string();
+    let qid = q["id"].as_str().unwrap().to_string();
+
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": pid, "to": qid}));
+    post(&client, &base, "/v1/edge/add", "a", json!({"graph": gid, "from": qid, "to": omega}));
+
+    // Claim and close p with an output; q becomes ready.
+    post(&client, &base, "/v1/node/claim", "a", json!({"node": pid}));
+    let resp = post(&client, &base, "/v1/node/close", "a", json!({"node": pid, "resolution": "done", "output": {"from": "p"}}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // With the flag: 200 with {node, inputs}, carrying p's output.
+    let resp = post(&client, &base, "/v1/node/claim-next?with_inputs=true", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["node"]["id"], qid);
+    assert_eq!(body["node"]["status"], "claimed");
+    let inputs = body["inputs"].as_array().expect("inputs is an array");
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["node"], pid);
+    assert_eq!(inputs[0]["output"], json!({"from": "p"}));
+
+    // Release q so it is claimable again for the without-flag check.
+    let resp = post(&client, &base, "/v1/node/release", "a", json!({"node": qid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Without the flag: the bare node, no top-level "inputs" key.
+    let resp = post(&client, &base, "/v1/node/claim-next", "a", json!({"graph": gid}));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["id"], qid, "response is the bare node object");
+    assert!(body.get("inputs").is_none(), "no bundle without the flag");
+    assert!(body.get("node").is_none(), "no wrapper without the flag");
+}
+
+#[test]
 fn render_returns_text_in_both_modes() {
     let base = spawn_server();
     let client = Client::new();

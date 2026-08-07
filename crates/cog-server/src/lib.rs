@@ -85,6 +85,7 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/graph/:id/log", get(graph_log))
         .route("/v1/graph/:id/render", get(graph_render))
         .route("/v1/node/:id", get(node_get))
+        .route("/v1/node/:id/inputs", get(node_inputs))
         .route("/v1/node/:id/log", get(node_log))
         .route("/v1/graph/:id/events", get(graph_events))
         .route("/v1/health", get(health))
@@ -201,6 +202,27 @@ fn ok_notify(state: &AppState) -> Response {
     ok()
 }
 
+/// The `[{node, name, output}]` JSON array of a node's inputs (spec-io). Locks
+/// the store to read and drops the guard before returning.
+fn inputs_json(state: &AppState, node: &HashId) -> Result<Value, ApiError> {
+    let inputs = lock(state).inputs(node)?;
+    let arr: Vec<Value> = inputs
+        .into_iter()
+        .map(|(id, name, output)| json!({"node": id.as_str(), "name": name, "output": output}))
+        .collect();
+    Ok(Value::Array(arr))
+}
+
+/// The `claim-next` response for a freshly-claimed node: the bare node by
+/// default, or `{node, inputs}` when the caller passed `?with_inputs=true`.
+fn claim_next_response(state: &AppState, node: cog_core::Node, with_inputs: bool) -> ApiResult {
+    if !with_inputs {
+        return Ok(Json(node).into_response());
+    }
+    let inputs = inputs_json(state, &node.id)?;
+    Ok(Json(json!({"node": node, "inputs": inputs})).into_response())
+}
+
 // --- Request bodies -------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -280,6 +302,8 @@ struct NodeRef {
 struct NodeClose {
     node: HashId,
     resolution: Status,
+    #[serde(default)]
+    output: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +333,8 @@ const CLAIM_WAIT_CAP_SECS: f64 = 300.0;
 struct ClaimNextQuery {
     #[serde(default)]
     wait: Option<f64>,
+    #[serde(default)]
+    with_inputs: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -397,10 +423,12 @@ async fn node_claim_next(
     let req: GraphRefBody = parse(&body)?;
 
     // Attempt the claim once. A claim changes the ready set, so wake other
-    // waiters. The store guard is dropped before we ever `.await`.
-    if let Some(node) = lock(&state).claim_next(&actor, &req.graph)? {
+    // waiters. The store guard is dropped before we ever `.await` — and before
+    // `claim_next_response` re-locks to read the node's inputs.
+    let claimed = lock(&state).claim_next(&actor, &req.graph)?;
+    if let Some(node) = claimed {
         state.ready.notify_waiters();
-        return Ok(Json(node).into_response());
+        return claim_next_response(&state, node, q.with_inputs);
     }
 
     // Without a positive `wait` the endpoint keeps its non-blocking contract.
@@ -416,9 +444,10 @@ async fn node_claim_next(
         // Subscribe before the claim attempt so a mutation between attempt and
         // await is not lost; the 250ms backstop covers the registration gap.
         let notified = state.ready.notified();
-        if let Some(node) = lock(&state).claim_next(&actor, &req.graph)? {
+        let claimed = lock(&state).claim_next(&actor, &req.graph)?;
+        if let Some(node) = claimed {
             state.ready.notify_waiters();
-            return Ok(Json(node).into_response());
+            return claim_next_response(&state, node, q.with_inputs);
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -493,7 +522,7 @@ async fn node_reopen(State(state): State<AppState>, headers: HeaderMap, body: By
 async fn node_close(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeClose = parse(&body)?;
-    lock(&state).close(&actor, &req.node, req.resolution)?;
+    lock(&state).close(&actor, &req.node, req.resolution, req.output.as_ref())?;
     Ok(ok_notify(&state))
 }
 
@@ -611,6 +640,13 @@ async fn node_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiR
         .get_node(&HashId::from_stored(id))?
         .ok_or(Error::NotFound("node"))?;
     Ok(Json(node).into_response())
+}
+
+/// A node's inputs — its predecessors' `{node, name, output}` (spec-io). A read,
+/// so no actor.
+async fn node_inputs(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let inputs = inputs_json(&state, &HashId::from_stored(id))?;
+    Ok(Json(inputs).into_response())
 }
 
 async fn node_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
