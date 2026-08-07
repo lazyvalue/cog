@@ -27,6 +27,10 @@ pub struct Cli {
     #[arg(long, global = true, env = "COG_ACTOR")]
     pub actor: Option<String>,
 
+    /// Print only this top-level field of a JSON-object response, raw.
+    #[arg(long = "field", short = 'r', global = true)]
+    pub field: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -110,6 +114,9 @@ pub enum GraphCmd {
         #[arg(long)]
         mermaid: bool,
     },
+    /// Import a whole graph (nodes + edges) from a spec: inline JSON, @file, or
+    /// - for stdin.
+    Import { spec: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +124,9 @@ pub enum NodeCmd {
     /// Add a node to a graph.
     Add {
         graph: String,
+        /// Human-readable node name (a display label).
+        #[arg(long)]
+        name: String,
         /// Node content: inline JSON, @file, or - for stdin.
         #[arg(long)]
         content: String,
@@ -132,6 +142,8 @@ pub enum NodeCmd {
     Remove { id: String },
     /// Claim a node.
     Claim { id: String },
+    /// Claim the next ready node of a graph.
+    ClaimNext { graph: String },
     /// Release a node.
     Release { id: String },
     /// Reopen a node.
@@ -376,15 +388,20 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             let mode = if *mermaid { "mermaid" } else { "ascii" };
             get(format!("/v1/graph/{id}/render?mode={mode}"))
         }
+        GraphCmd::Import { spec } => post("/v1/graph/import", resolve_json_input(spec)?),
     };
     Ok(req)
 }
 
 fn build_node(cmd: &NodeCmd) -> Result<Request> {
     let req = match cmd {
-        NodeCmd::Add { graph, content } => post(
+        NodeCmd::Add {
+            graph,
+            name,
+            content,
+        } => post(
             "/v1/node/add",
-            json!({ "graph": graph, "content": resolve_json_input(content)? }),
+            json!({ "graph": graph, "name": name, "content": resolve_json_input(content)? }),
         ),
         NodeCmd::Edit { id, content } => post(
             "/v1/node/edit",
@@ -392,6 +409,9 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
         ),
         NodeCmd::Remove { id } => post("/v1/node/remove", json!({ "node": id })),
         NodeCmd::Claim { id } => post("/v1/node/claim", json!({ "node": id })),
+        NodeCmd::ClaimNext { graph } => {
+            post("/v1/node/claim-next", json!({ "graph": graph }))
+        }
         NodeCmd::Release { id } => post("/v1/node/release", json!({ "node": id })),
         NodeCmd::Reopen { id } => post("/v1/node/reopen", json!({ "node": id })),
         NodeCmd::Close { id, resolution } => post(
@@ -429,6 +449,38 @@ fn is_render(command: &Command) -> bool {
     )
 }
 
+/// Whether a command is `node claim-next`, which has special response handling
+/// (a `204` means "nothing ready" and exits `3` with no output).
+fn is_claim_next(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Node {
+            cmd: NodeCmd::ClaimNext { .. }
+        }
+    )
+}
+
+/// The disposition of a `claim-next` response, chosen by HTTP status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimNext {
+    /// `200`: a node was claimed — print it and exit `0`.
+    Node,
+    /// `204`: nothing ready — print nothing and exit `3`.
+    Empty,
+    /// Any other status — print the error envelope and exit `1`.
+    Error,
+}
+
+/// Map a `claim-next` HTTP status to its disposition. Factored out so the
+/// exit-code decision is testable without a live server.
+pub fn claim_next_outcome(status: u16) -> ClaimNext {
+    match status {
+        200 => ClaimNext::Node,
+        204 => ClaimNext::Empty,
+        _ => ClaimNext::Error,
+    }
+}
+
 /// Extract the raw `text` field from a render response body (`{"mode","text"}`).
 fn extract_render_text(body: &str) -> Result<String> {
     let value: Value = serde_json::from_str(body).context("parsing render response")?;
@@ -437,6 +489,36 @@ fn extract_render_text(body: &str) -> Result<String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .context("render response missing text field")
+}
+
+/// Extract one top-level `key` from a JSON-object response body, formatted raw:
+/// a string prints unquoted; anything else prints as compact JSON. Errors when
+/// the body is not an object or the key is absent.
+fn extract_field(body: &str, key: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(body).context("parsing response")?;
+    let object = value
+        .as_object()
+        .context("response is not a JSON object")?;
+    let field = object
+        .get(key)
+        .with_context(|| format!("response has no field {key}"))?;
+    match field {
+        Value::String(s) => Ok(s.clone()),
+        other => serde_json::to_string(other).context("serializing field value"),
+    }
+}
+
+/// Print a successful response: the render diagram raw, a single field raw when
+/// `--field` is set, or the whole JSON body otherwise.
+fn print_success(text: &str, render: bool, field: Option<&str>) -> Result<()> {
+    if render {
+        println!("{}", extract_render_text(text)?);
+    } else if let Some(key) = field {
+        println!("{}", extract_field(text, key)?);
+    } else {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 fn get(path: String) -> Request {
@@ -475,6 +557,8 @@ fn execute(cli: Cli) -> Result<i32> {
     let actor = resolve_actor(cli.actor, &config);
 
     let render = is_render(&cli.command);
+    let claim_next = is_claim_next(&cli.command);
+    let field = cli.field.clone();
     let req = build_request(&cli.command)?;
     let full = format!("{}{}", url.trim_end_matches('/'), req.path);
 
@@ -497,12 +581,23 @@ fn execute(cli: Cli) -> Result<i32> {
 
     let status = resp.status();
     let text = resp.text().context("reading response body")?;
+
+    if claim_next {
+        return match claim_next_outcome(status.as_u16()) {
+            ClaimNext::Node => {
+                print_success(&text, render, field.as_deref())?;
+                Ok(0)
+            }
+            ClaimNext::Empty => Ok(3),
+            ClaimNext::Error => {
+                eprintln!("{text}");
+                Ok(1)
+            }
+        };
+    }
+
     if status.is_success() {
-        if render {
-            println!("{}", extract_render_text(&text)?);
-        } else {
-            println!("{text}");
-        }
+        print_success(&text, render, field.as_deref())?;
         Ok(0)
     } else {
         eprintln!("{text}");
@@ -671,10 +766,88 @@ mod tests {
 
     #[test]
     fn maps_node_add() {
-        let r = req_of(&["cog", "node", "add", "g1", "--content", "{\"x\":true}"]);
+        let r = req_of(&[
+            "cog", "node", "add", "g1", "--name", "step one", "--content", "{\"x\":true}",
+        ]);
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/node/add");
-        assert_eq!(r.body.unwrap(), json!({ "graph": "g1", "content": { "x": true } }));
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "graph": "g1", "name": "step one", "content": { "x": true } })
+        );
+    }
+
+    #[test]
+    fn maps_node_claim_next() {
+        let r = req_of(&["cog", "node", "claim-next", "g1"]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/node/claim-next");
+        assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
+    }
+
+    #[test]
+    fn maps_graph_import() {
+        let spec = json!({
+            "name": "plan",
+            "description": "d",
+            "nodes": [{ "name": "a", "content": { "x": 1 } }],
+            "edges": [{ "from": "a", "to": "omega" }],
+        });
+        let r = req_of(&["cog", "graph", "import", &spec.to_string()]);
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.path, "/v1/graph/import");
+        assert_eq!(r.body.unwrap(), spec);
+    }
+
+    // ---- claim-next exit-code decision ----
+
+    #[test]
+    fn claim_next_outcome_by_status() {
+        assert_eq!(claim_next_outcome(200), ClaimNext::Node);
+        assert_eq!(claim_next_outcome(204), ClaimNext::Empty);
+        assert_eq!(claim_next_outcome(409), ClaimNext::Error);
+    }
+
+    #[test]
+    fn claim_next_command_is_detected() {
+        let cn = Cli::try_parse_from(["cog", "node", "claim-next", "g1"]).unwrap();
+        assert!(is_claim_next(&cn.command));
+        let claim = Cli::try_parse_from(["cog", "node", "claim", "n1"]).unwrap();
+        assert!(!is_claim_next(&claim.command));
+    }
+
+    // ---- --field extraction ----
+
+    #[test]
+    fn field_extracts_string_unquoted() {
+        let body = json!({ "id": "n7", "name": "a" }).to_string();
+        assert_eq!(extract_field(&body, "id").unwrap(), "n7");
+    }
+
+    #[test]
+    fn field_extracts_object_as_compact_json() {
+        let body = json!({ "content": { "x": 1 }, "n": 3 }).to_string();
+        assert_eq!(extract_field(&body, "content").unwrap(), "{\"x\":1}");
+        assert_eq!(extract_field(&body, "n").unwrap(), "3");
+    }
+
+    #[test]
+    fn field_missing_key_errors() {
+        let body = json!({ "id": "n7" }).to_string();
+        assert!(extract_field(&body, "nope").is_err());
+    }
+
+    #[test]
+    fn field_non_object_errors() {
+        assert!(extract_field("[1,2,3]", "id").is_err());
+    }
+
+    #[test]
+    fn field_flag_parses_with_short_alias() {
+        let long = Cli::try_parse_from(["cog", "--field", "id", "graph", "get", "g1"]).unwrap();
+        assert_eq!(long.field.as_deref(), Some("id"));
+        let short = Cli::try_parse_from(["cog", "-r", "id", "graph", "get", "g1"]).unwrap();
+        assert_eq!(short.field.as_deref(), Some("id"));
     }
 
     #[test]
