@@ -124,6 +124,9 @@ pub enum GraphCmd {
         id: String,
         #[arg(long)]
         mermaid: bool,
+        /// Render the parallel frontiers (one wave per row) instead of the tree.
+        #[arg(long)]
+        frontiers: bool,
     },
     /// Import a whole graph (nodes + edges) from a spec: inline JSON, @file, or
     /// - for stdin.
@@ -445,8 +448,14 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             };
             get(path)
         }
-        GraphCmd::Render { id, mermaid } => {
-            let mode = if *mermaid { "mermaid" } else { "ascii" };
+        GraphCmd::Render { id, mermaid, frontiers } => {
+            let mode = if *frontiers {
+                "frontiers"
+            } else if *mermaid {
+                "mermaid"
+            } else {
+                "ascii"
+            };
             get(format!("/v1/graph/{id}/render?mode={mode}"))
         }
         GraphCmd::Import { spec } => post("/v1/graph/import", resolve_json_input(spec)?),
@@ -1201,6 +1210,9 @@ mod tests {
         assert_eq!(mermaid.method, Method::Get);
         assert_eq!(mermaid.path, "/v1/graph/g1/render?mode=mermaid");
         assert_eq!(mermaid.body, None);
+
+        let frontiers = req_of(&["cog", "graph", "render", "g1", "--frontiers"]);
+        assert_eq!(frontiers.path, "/v1/graph/g1/render?mode=frontiers");
     }
 
     #[test]

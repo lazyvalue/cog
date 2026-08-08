@@ -16,6 +16,7 @@ use crate::model::{Edge, Graph, Node};
 pub enum Mode {
     Ascii,
     Mermaid,
+    Frontiers,
 }
 
 impl Mode {
@@ -23,6 +24,7 @@ impl Mode {
         match self {
             Mode::Ascii => "ascii",
             Mode::Mermaid => "mermaid",
+            Mode::Frontiers => "frontiers",
         }
     }
 
@@ -31,6 +33,7 @@ impl Mode {
         match s {
             "ascii" => Some(Mode::Ascii),
             "mermaid" => Some(Mode::Mermaid),
+            "frontiers" => Some(Mode::Frontiers),
             _ => None,
         }
     }
@@ -63,10 +66,66 @@ pub fn render(graph: &Graph, nodes: &[Node], edges: &[Edge], mode: Mode) -> Stri
         nodes.iter().map(|n| (n.id.as_str(), n.name.as_str())).collect();
     let omega = graph.omega.as_str();
 
+    // The frontier of a node is its longest dependency chain from a root — the
+    // parallel wave it belongs to. Both the ascii tags and the frontiers view use it.
+    let frontier = frontiers(&order, &succ, &status_of);
+
     match mode {
-        Mode::Ascii => to_ascii(&order, &succ, &status_of, &name_of, omega),
+        Mode::Ascii => to_ascii(&order, &succ, &status_of, &name_of, &frontier, omega),
         Mode::Mermaid => to_mermaid(&order, &succ, &status_of, &name_of, omega),
+        Mode::Frontiers => to_frontiers(&status_of, &name_of, &frontier, omega),
     }
+}
+
+/// Each node's **frontier** — the length of its longest dependency chain from a
+/// root, i.e. the parallel wave it can first run in. Roots are frontier 0; a node
+/// is one past its deepest predecessor. Relaxed along the topological order.
+fn frontiers<'a>(
+    order: &[&'a str],
+    succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    status_of: &BTreeMap<&'a str, &'a str>,
+) -> BTreeMap<&'a str, usize> {
+    let mut depth: BTreeMap<&str, usize> = status_of.keys().map(|&id| (id, 0usize)).collect();
+    for &u in order {
+        let du = depth[u];
+        if let Some(vs) = succ.get(u) {
+            for &v in vs {
+                let d = depth.get_mut(v).expect("successor is a known node");
+                *d = (*d).max(du + 1);
+            }
+        }
+    }
+    depth
+}
+
+/// The frontiers view: one row per wave, listing the nodes that can run once the
+/// rows above have closed. This is the parallelizable frontier made explicit — it
+/// is a planning layering (longest-path depth), not the runtime schedule, since a
+/// node is claimable the moment its own predecessors close.
+fn to_frontiers<'a>(
+    status_of: &BTreeMap<&'a str, &'a str>,
+    name_of: &BTreeMap<&'a str, &'a str>,
+    frontier: &BTreeMap<&'a str, usize>,
+    omega: &str,
+) -> String {
+    let max = frontier.values().copied().max().unwrap_or(0);
+    // status_of is a BTreeMap, so ids are already in a stable (id) order per wave.
+    let mut out = String::from("graph (frontiers)\n");
+    for level in 0..=max {
+        let row: Vec<String> = status_of
+            .keys()
+            .filter(|&&id| frontier[id] == level)
+            .map(|&id| {
+                let status = status_of.get(id).copied().unwrap_or("unknown");
+                let omark = if id == omega { " (omega)" } else { "" };
+                format!("{} [{status}]{omark}", label_of(id, name_of))
+            })
+            .collect();
+        if !row.is_empty() {
+            out.push_str(&format!("frontier {level}: {}\n", row.join(", ")));
+        }
+    }
+    out
 }
 
 /// The display label for `id`: its name, or the id itself when the name is empty
@@ -135,23 +194,15 @@ fn to_ascii<'a>(
     succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     status_of: &BTreeMap<&'a str, &'a str>,
     name_of: &BTreeMap<&'a str, &'a str>,
+    frontier: &BTreeMap<&'a str, usize>,
     omega: &str,
 ) -> String {
-    // Topological position, for acyclic draw-parent choice and longest-path depth.
+    // Topological position, for acyclic draw-parent choice and depth comparison.
     let topo_index: BTreeMap<&str, usize> =
         order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    // Longest-path depth from any root, relaxed along the topological order.
-    let mut depth: BTreeMap<&str, usize> = status_of.keys().map(|&id| (id, 0usize)).collect();
-    for &u in order {
-        let du = depth[u];
-        if let Some(vs) = succ.get(u) {
-            for &v in vs {
-                let d = depth.get_mut(v).expect("successor is a known node");
-                *d = (*d).max(du + 1);
-            }
-        }
-    }
+    // A node's frontier doubles as its longest-path depth for placement.
+    let depth = frontier;
 
     // Predecessors, to pick each node's draw-parent.
     let mut preds: BTreeMap<&str, Vec<&str>> =
@@ -203,12 +254,12 @@ fn to_ascii<'a>(
     let mut out = String::from("graph (dependency tree)\n");
     let mut drawn: BTreeSet<&str> = BTreeSet::new();
     for &root in &roots {
-        walk_tree(root, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, status_of, name_of, omega);
+        walk_tree(root, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, frontier, status_of, name_of, omega);
     }
     // Safety net: anything a cycle left undrawn is emitted as its own root.
     for &id in status_of.keys() {
         if !drawn.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, status_of, name_of, omega);
+            walk_tree(id, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, frontier, status_of, name_of, omega);
         }
     }
     out
@@ -225,13 +276,16 @@ fn walk_tree<'a>(
     succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     draw_parent: &BTreeMap<&'a str, Option<&'a str>>,
     sub_depth: &BTreeMap<&'a str, usize>,
+    frontier: &BTreeMap<&'a str, usize>,
     status_of: &BTreeMap<&'a str, &'a str>,
     name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
 ) {
     let status = status_of.get(id).copied().unwrap_or("unknown");
-    let omark = if id == omega { " (omega)" } else { "" };
-    let label = format!("{} [{status}]{omark}", label_of(id, name_of));
+    let fr = frontier.get(id).copied().unwrap_or(0);
+    // Each node carries its frontier (parallel wave); omega is also marked.
+    let tag = if id == omega { format!(" (f{fr}, omega)") } else { format!(" (f{fr})") };
+    let label = format!("{} [{status}]{tag}", label_of(id, name_of));
 
     if is_root {
         out.push_str(&label);
@@ -262,14 +316,16 @@ fn walk_tree<'a>(
         // and it is not already drawn; otherwise it is a reference to its full draw.
         let is_tree = draw_parent.get(c).copied().flatten() == Some(id) && !drawn.contains(c);
         if is_tree {
-            walk_tree(c, &child_prefix, last, false, out, drawn, succ, draw_parent, sub_depth, status_of, name_of, omega);
+            walk_tree(c, &child_prefix, last, false, out, drawn, succ, draw_parent, sub_depth, frontier, status_of, name_of, omega);
         } else {
+            // A reference to c's full draw elsewhere: the arrow gives the direction
+            // (↑ already shown above, ↓ shown below) and the frontier locates it.
             let cstatus = status_of.get(c).copied().unwrap_or("unknown");
             let arrow = if drawn.contains(c) { "↑" } else { "↓" };
-            let what = if c == omega { "omega" } else { "seen" };
+            let frc = frontier.get(c).copied().unwrap_or(0);
             out.push_str(&child_prefix);
             out.push_str(if last { "└─ " } else { "├─ " });
-            out.push_str(&format!("{} [{cstatus}] ({arrow} {what})\n", label_of(c, name_of)));
+            out.push_str(&format!("{} [{cstatus}] ({arrow} f{frc})\n", label_of(c, name_of)));
         }
     }
 }
@@ -356,8 +412,10 @@ mod tests {
         let (g, nodes, edges) = tiny_graph();
         let out = render(&g, &nodes, &edges, Mode::Ascii);
         assert!(out.contains("graph (dependency tree)"));
-        assert!(out.contains("name-n1 [open]\n"), "root at the margin, labelled by name");
-        assert!(out.contains("└─ name-om [open] (omega)"), "omega is the indented child");
+        // Root at the margin, tagged with its frontier (f0).
+        assert!(out.contains("name-n1 [open] (f0)\n"), "root at the margin, labelled by name");
+        // Omega is the indented child at frontier 1, marked omega.
+        assert!(out.contains("└─ name-om [open] (f1, omega)"), "omega is the indented child");
         let n1 = out.find("n1").expect("n1 present");
         let om = out.find("om ").expect("om present");
         assert!(n1 < om, "root n1 renders before its child");
@@ -384,7 +442,7 @@ mod tests {
         let out = render(&g, &nodes, &edges, Mode::Ascii);
         assert!(!out.contains("ghost"));
         // With the only edge dropped, n1 and om are both roots — no connectors.
-        assert!(out.contains("name-n1 [open]\n"));
+        assert!(out.contains("name-n1 [open] (f0)\n"));
         assert!(!out.contains("└─"));
     }
 
@@ -412,14 +470,14 @@ mod tests {
         };
         let edges = vec![e("a", "b"), e("a", "c"), e("b", "d"), e("c", "d")];
         let out = render(&graph, &nodes, &edges, Mode::Ascii);
-        // d (omega) is drawn in full under one parent and referenced from the other,
-        // so exactly one reference line appears; the full draw carries "(omega)".
-        assert_eq!(out.matches("(↓ omega)").count(), 1, "shared omega referenced once");
-        assert_eq!(out.matches("(omega)").count(), 1, "omega drawn in full once");
+        // d (omega, frontier 2) is drawn in full under one parent and referenced from
+        // the other, so exactly one downward reference appears; the full draw is omega.
+        assert_eq!(out.matches("(↓ f2)").count(), 1, "shared omega referenced once, downward");
+        assert_eq!(out.matches(", omega)").count(), 1, "omega drawn in full once");
         assert!(out.contains("├─ ") && out.contains("└─ "), "has branch connectors");
         // The full omega draw is the last line — bottom of the layout.
         let last = out.trim_end().lines().last().unwrap();
-        assert!(last.contains("(omega)") && !last.contains('↓'), "omega is the last line");
+        assert!(last.contains("omega)") && !last.contains('↓'), "omega is the last line");
     }
 
     #[test]
@@ -452,13 +510,13 @@ mod tests {
         let lines: Vec<&str> = out.trim_end().lines().collect();
         let last = *lines.last().unwrap();
         // Omega is the final line, drawn in full (not a reference).
-        assert!(last.contains("(omega)") && !last.contains('↓'), "omega is the last line: {out}");
+        assert!(last.contains("omega)") && !last.contains('↓'), "omega is the last line: {out}");
         // And the most-indented: its leading whitespace is the longest.
         let indent = |l: &str| l.len() - l.trim_start().len();
         let max_indent = lines.iter().map(|l| indent(l)).max().unwrap();
         assert_eq!(indent(last), max_indent, "omega is the deepest line: {out}");
-        // The shallower path references omega downward exactly once.
-        assert_eq!(out.matches("(↓ omega)").count(), 1, "short path points down to omega: {out}");
+        // The shallower path references omega (frontier 3) downward exactly once.
+        assert_eq!(out.matches("(↓ f3)").count(), 1, "short path points down to omega: {out}");
     }
 
     #[test]
@@ -476,7 +534,7 @@ mod tests {
         n1.name = String::new();
         let nodes = vec![n1, node("om", Status::Open)];
         let ascii = render(&graph, &nodes, &[], Mode::Ascii);
-        assert!(ascii.contains("n1 [open]\n"), "empty name shows the id in ascii");
+        assert!(ascii.contains("n1 [open] (f0)\n"), "empty name shows the id in ascii");
         let mermaid = render(&graph, &nodes, &[], Mode::Mermaid);
         assert!(mermaid.contains("n1[\"n1 · open\"]"), "empty name shows the id in mermaid");
     }
@@ -485,6 +543,42 @@ mod tests {
     fn mode_from_str_round_trips() {
         assert_eq!(Mode::from_str("ascii"), Some(Mode::Ascii));
         assert_eq!(Mode::from_str("mermaid"), Some(Mode::Mermaid));
+        assert_eq!(Mode::from_str("frontiers"), Some(Mode::Frontiers));
         assert_eq!(Mode::from_str("bogus"), None);
+    }
+
+    #[test]
+    fn frontiers_group_nodes_by_wave() {
+        // r -> {a, b}; a -> om; b -> om. a and b share frontier 1; om is frontier 2.
+        let graph = Graph {
+            id: HashId::from_stored("g"),
+            name: "waves".to_string(),
+            description: String::new(),
+            omega: HashId::from_stored("om"),
+            sealed: false,
+            prototype: false,
+        };
+        let nodes = vec![
+            node("r", Status::Done),
+            node("a", Status::Done),
+            node("b", Status::Open),
+            node("om", Status::Open),
+        ];
+        let e = |f: &str, t: &str| Edge {
+            from: HashId::from_stored(f),
+            to: HashId::from_stored(t),
+        };
+        let edges = vec![e("r", "a"), e("r", "b"), e("a", "om"), e("b", "om")];
+        let out = render(&graph, &nodes, &edges, Mode::Frontiers);
+
+        assert!(out.starts_with("graph (frontiers)\n"));
+        assert!(out.contains("frontier 0: name-r [done]\n"), "root wave: {out}");
+        // a and b are the same wave, listed together in id order.
+        assert!(out.contains("frontier 1: name-a [done], name-b [open]\n"), "shared wave: {out}");
+        // omega is its own final wave, marked.
+        assert!(out.contains("frontier 2: name-om [open] (omega)\n"), "omega wave: {out}");
+        // Waves ascend and omega is the last line.
+        let last = out.trim_end().lines().last().unwrap();
+        assert!(last.starts_with("frontier 2:") && last.contains("(omega)"));
     }
 }
