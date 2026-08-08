@@ -64,7 +64,7 @@ pub fn render(graph: &Graph, nodes: &[Node], edges: &[Edge], mode: Mode) -> Stri
     let omega = graph.omega.as_str();
 
     match mode {
-        Mode::Ascii => to_ascii(&succ, &status_of, &name_of, omega),
+        Mode::Ascii => to_ascii(&order, &succ, &status_of, &name_of, omega),
         Mode::Mermaid => to_mermaid(&order, &succ, &status_of, &name_of, omega),
     }
 }
@@ -120,35 +120,95 @@ fn topo_order<'a>(
     order
 }
 
-/// A top-down dependency tree: each root at the margin, children indented under
-/// their parent with `├─`/`└─`/`│` connectors. A DAG node reached by more than
-/// one parent is drawn once and shown as `(↑ seen)` afterward, so every edge is
-/// represented without redrawing subtrees. Nodes unreachable from any root (an
-/// island, or a cycle remnant) are printed as their own roots so nothing is lost.
+/// A dependency tree drawn top-left to bottom-right: roots at the margin, each node
+/// indented under a parent with `├─`/`└─`/`│` connectors, and the omega node as the
+/// last and deepest line. To achieve that, a node reached by more than one parent is
+/// drawn in full under its *deepest* parent (the one on the longest path from a
+/// root), and siblings are ordered deepest-last — so the descent toward omega is
+/// always the final branch. The node's other, shallower parents show a reference
+/// line (`↑ seen` when the full draw is above, `↓ below`/`↓ omega` when it is below),
+/// so every edge is still represented without redrawing subtrees. Roots are ordered
+/// so the omega-bearing one comes last; islands and cycle remnants (which never
+/// reach omega) are drawn first, so nothing is lost.
 fn to_ascii<'a>(
+    order: &[&'a str],
     succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     status_of: &BTreeMap<&'a str, &'a str>,
     name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
 ) -> String {
-    let mut has_incoming: BTreeSet<&str> = BTreeSet::new();
-    for tos in succ.values() {
-        has_incoming.extend(tos.iter().copied());
-    }
+    // Topological position, for acyclic draw-parent choice and longest-path depth.
+    let topo_index: BTreeMap<&str, usize> =
+        order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    let mut out = String::from("graph (dependency tree)\n");
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-
-    // Real roots first (id order via the sorted status_of keys), then any node the
-    // roots did not reach.
-    for &id in status_of.keys() {
-        if !has_incoming.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, name_of, omega);
+    // Longest-path depth from any root, relaxed along the topological order.
+    let mut depth: BTreeMap<&str, usize> = status_of.keys().map(|&id| (id, 0usize)).collect();
+    for &u in order {
+        let du = depth[u];
+        if let Some(vs) = succ.get(u) {
+            for &v in vs {
+                let d = depth.get_mut(v).expect("successor is a known node");
+                *d = (*d).max(du + 1);
+            }
         }
     }
+
+    // Predecessors, to pick each node's draw-parent.
+    let mut preds: BTreeMap<&str, Vec<&str>> =
+        status_of.keys().map(|&id| (id, Vec::new())).collect();
+    for (&p, vs) in succ {
+        for &v in vs {
+            preds.get_mut(v).expect("edge endpoint is a known node").push(p);
+        }
+    }
+
+    // Draw-parent = the predecessor earlier in topo order with the greatest
+    // (depth, id) — the deepest, latest-drawn parent, so the full draw sinks toward
+    // the bottom-right. A node with no earlier predecessor (a root, island, or cycle
+    // remnant) has none and is drawn at the margin.
+    let mut draw_parent: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut tree_children: BTreeMap<&str, Vec<&str>> =
+        status_of.keys().map(|&id| (id, Vec::new())).collect();
+    let mut roots: Vec<&str> = Vec::new();
+    for &c in status_of.keys() {
+        let ci = topo_index[c];
+        let chosen = preds[c]
+            .iter()
+            .copied()
+            .filter(|&p| topo_index[p] < ci)
+            .max_by(|&a, &b| depth[a].cmp(&depth[b]).then(a.cmp(b)));
+        draw_parent.insert(c, chosen);
+        match chosen {
+            Some(p) => tree_children.get_mut(p).expect("parent is a known node").push(c),
+            None => roots.push(c),
+        }
+    }
+
+    // The greatest depth in each node's tree-subtree, computed children-first over
+    // the reverse topological order. This — not a node's own depth — is what orders
+    // the descent to omega last: two equal-depth branches are ranked by how deep
+    // their subtrees ultimately sink.
+    let mut sub_depth: BTreeMap<&str, usize> = depth.clone();
+    for &id in order.iter().rev() {
+        if let Some(&p) = draw_parent.get(id).and_then(|o| o.as_ref()) {
+            let s = sub_depth[id];
+            let d = sub_depth.get_mut(p).expect("parent is a known node");
+            *d = (*d).max(s);
+        }
+    }
+
+    // Roots ordered so the deepest subtree (the one sinking to omega) is drawn last.
+    roots.sort_by(|&a, &b| sub_depth[a].cmp(&sub_depth[b]).then(a.cmp(b)));
+
+    let mut out = String::from("graph (dependency tree)\n");
+    let mut drawn: BTreeSet<&str> = BTreeSet::new();
+    for &root in &roots {
+        walk_tree(root, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, status_of, name_of, omega);
+    }
+    // Safety net: anything a cycle left undrawn is emitted as its own root.
     for &id in status_of.keys() {
-        if !visited.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut visited, succ, status_of, name_of, omega);
+        if !drawn.contains(id) {
+            walk_tree(id, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, status_of, name_of, omega);
         }
     }
     out
@@ -161,8 +221,10 @@ fn walk_tree<'a>(
     is_last: bool,
     is_root: bool,
     out: &mut String,
-    visited: &mut BTreeSet<&'a str>,
+    drawn: &mut BTreeSet<&'a str>,
     succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    draw_parent: &BTreeMap<&'a str, Option<&'a str>>,
+    sub_depth: &BTreeMap<&'a str, usize>,
     status_of: &BTreeMap<&'a str, &'a str>,
     name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
@@ -178,23 +240,37 @@ fn walk_tree<'a>(
         out.push_str(prefix);
         out.push_str(if is_last { "└─ " } else { "├─ " });
         out.push_str(&label);
-        if visited.contains(id) {
-            out.push_str(" (↑ seen)\n");
-            return;
-        }
         out.push('\n');
     }
-    visited.insert(id);
+    drawn.insert(id);
 
-    let children: Vec<&str> = succ.get(id).map(|s| s.iter().copied().collect()).unwrap_or_default();
+    // Successors ordered deepest-last, so the branch descending toward omega is the
+    // final one drawn.
+    let mut kids: Vec<&str> =
+        succ.get(id).map(|s| s.iter().copied().collect()).unwrap_or_default();
+    kids.sort_by(|&a, &b| sub_depth[a].cmp(&sub_depth[b]).then(a.cmp(b)));
+
     let child_prefix = if is_root {
         String::new()
     } else {
         format!("{prefix}{}", if is_last { "   " } else { "│  " })
     };
-    let n = children.len();
-    for (i, &c) in children.iter().enumerate() {
-        walk_tree(c, &child_prefix, i + 1 == n, false, out, visited, succ, status_of, name_of, omega);
+    let n = kids.len();
+    for (i, &c) in kids.iter().enumerate() {
+        let last = i + 1 == n;
+        // A child is drawn in full here only if this node is its chosen draw-parent
+        // and it is not already drawn; otherwise it is a reference to its full draw.
+        let is_tree = draw_parent.get(c).copied().flatten() == Some(id) && !drawn.contains(c);
+        if is_tree {
+            walk_tree(c, &child_prefix, last, false, out, drawn, succ, draw_parent, sub_depth, status_of, name_of, omega);
+        } else {
+            let cstatus = status_of.get(c).copied().unwrap_or("unknown");
+            let arrow = if drawn.contains(c) { "↑" } else { "↓" };
+            let what = if c == omega { "omega" } else { "seen" };
+            out.push_str(&child_prefix);
+            out.push_str(if last { "└─ " } else { "├─ " });
+            out.push_str(&format!("{} [{cstatus}] ({arrow} {what})\n", label_of(c, name_of)));
+        }
     }
 }
 
@@ -336,9 +412,53 @@ mod tests {
         };
         let edges = vec![e("a", "b"), e("a", "c"), e("b", "d"), e("c", "d")];
         let out = render(&graph, &nodes, &edges, Mode::Ascii);
-        assert_eq!(out.matches("(↑ seen)").count(), 1, "shared node back-referenced once");
-        assert!(out.contains("(omega)"));
+        // d (omega) is drawn in full under one parent and referenced from the other,
+        // so exactly one reference line appears; the full draw carries "(omega)".
+        assert_eq!(out.matches("(↓ omega)").count(), 1, "shared omega referenced once");
+        assert_eq!(out.matches("(omega)").count(), 1, "omega drawn in full once");
         assert!(out.contains("├─ ") && out.contains("└─ "), "has branch connectors");
+        // The full omega draw is the last line — bottom of the layout.
+        let last = out.trim_end().lines().last().unwrap();
+        assert!(last.contains("(omega)") && !last.contains('↓'), "omega is the last line");
+    }
+
+    #[test]
+    fn ascii_puts_omega_last_and_deepest() {
+        // Two paths of unequal length converge on omega:
+        //   r -> short -> om   and   r -> a -> b -> om
+        // The omega draw must sink to the bottom-right: the last line, most indented.
+        let graph = Graph {
+            id: HashId::from_stored("g"),
+            name: "converge".to_string(),
+            description: String::new(),
+            omega: HashId::from_stored("om"),
+            sealed: false,
+            prototype: false,
+        };
+        let nodes = vec![
+            node("r", Status::Done),
+            node("short", Status::Done),
+            node("a", Status::Done),
+            node("b", Status::Done),
+            node("om", Status::Open),
+        ];
+        let e = |f: &str, t: &str| Edge {
+            from: HashId::from_stored(f),
+            to: HashId::from_stored(t),
+        };
+        let edges = vec![e("r", "short"), e("r", "a"), e("a", "b"), e("short", "om"), e("b", "om")];
+        let out = render(&graph, &nodes, &edges, Mode::Ascii);
+
+        let lines: Vec<&str> = out.trim_end().lines().collect();
+        let last = *lines.last().unwrap();
+        // Omega is the final line, drawn in full (not a reference).
+        assert!(last.contains("(omega)") && !last.contains('↓'), "omega is the last line: {out}");
+        // And the most-indented: its leading whitespace is the longest.
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let max_indent = lines.iter().map(|l| indent(l)).max().unwrap();
+        assert_eq!(indent(last), max_indent, "omega is the deepest line: {out}");
+        // The shallower path references omega downward exactly once.
+        assert_eq!(out.matches("(↓ omega)").count(), 1, "short path points down to omega: {out}");
     }
 
     #[test]

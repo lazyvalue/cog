@@ -1,7 +1,7 @@
 # spec-render — graph rendering
 
 **Status:** ACTIVE
-**Last updated:** 2026-08-06
+**Last updated:** 2026-08-07
 
 A read that renders a graph's structure as text in one of two modes: **ascii** (a
 readable dependency listing) and **mermaid** (a flowchart diagram). Pure
@@ -26,12 +26,15 @@ Two modes:
 
 - **mermaid** — a `graph TD` flowchart; nodes as `id["id · status"]`, edges as
   `from --> to`, the omega node marked.
-- **ascii** — a top-down dependency **tree drawing**: roots at the left margin,
-  each node's children indented beneath it with `├─` / `└─` / `│` connectors (like
-  `cargo tree`). Because a graph is a DAG, a node reached by more than one parent
-  is drawn in full at its first visit and shown as `<id> (↑ seen)` on later ones,
-  so every edge is represented without redrawing subtrees. The omega node is
-  marked.
+- **ascii** — a dependency **tree drawing** oriented top-left to bottom-right:
+  roots at the left margin, each node's children indented beneath it with `├─` /
+  `└─` / `│` connectors (like `cargo tree`), and the **omega node as the last and
+  deepest line**. Because a graph is a DAG, a node reached by more than one parent
+  is drawn in full under its *deepest* parent (the one on the longest path from a
+  root), with siblings ordered deepest-last so the descent toward omega is always
+  the final branch. The node's other, shallower parents show a reference line —
+  `(↑ seen)` when the full draw is above, `(↓ below)` / `(↓ omega)` when it is below
+  — so every edge is represented without redrawing subtrees.
 
 Node labels are the node id and its status only. Content is opaque (spec-graph),
 so it is never read for a label.
@@ -40,11 +43,12 @@ so it is never read for a label.
 
 **Rendering.** `render(graph, nodes, edges, mode) -> String` is a pure function in
 `cog-core`. The caller passes non-tombstoned nodes/edges. Output is deterministic —
-roots and children are visited in id order — so the same graph always renders
-identically. The omega node is marked in both modes. The ascii mode draws a
-dependency tree: DFS from each root (id-sorted), children indented under parents
-with box-drawing connectors, and a node already drawn elsewhere shown as a
-`(↑ seen)` back-reference instead of redrawing its subtree.
+nodes are visited in a fixed order (longest-path depth, then id) — so the same
+graph always renders identically. The omega node is marked in both modes. The ascii
+mode draws a dependency tree: each node under its deepest parent, siblings ordered
+by subtree depth so the path to omega descends last, and a node drawn elsewhere
+shown as a `(↑ seen)` / `(↓ below)` reference instead of redrawing its subtree —
+placing omega at the bottom-right.
 
 **Endpoint.** `GET /v1/graph/{id}/render?mode=ascii|mermaid` (default `ascii`)
 gathers the base facts and returns `{"mode": "...", "text": "..."}`. A missing
@@ -88,3 +92,8 @@ database or HTTP.
 - 2026-08-06 — revision — the ascii mode is now a dependency-tree drawing
   (indented `├─`/`└─`/`│` connectors, `(↑ seen)` back-references) instead of a flat
   topological listing. Server/CLI surfaces unchanged.
+- 2026-08-07 — revision — the ascii tree is reoriented top-left to bottom-right:
+  each shared node is drawn under its *deepest* parent (not its first) and siblings
+  are ordered deepest-last, so the omega node is the last and deepest line.
+  Shallower parents show `(↑ seen)` / `(↓ below)` references. Core-only change;
+  server/CLI surfaces unchanged.
