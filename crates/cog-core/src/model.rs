@@ -58,8 +58,8 @@ pub struct LogEntry {
     pub data: Value,
 }
 
-/// A node's notes, grouped for the `graph_notes` read. Carries the node's id and
-/// name alongside its notes ordered by `seq`.
+/// A node's notes, grouped for the `graph_node_notes` read. Carries the node's id
+/// and name alongside its notes ordered by `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteGroup {
     pub node: HashId,

@@ -21,12 +21,16 @@ without re-deriving state from git. Worklog = the *past* (what happened);
      `docs/decisions/` (light format, `docs/decisions/0000-template.md`).
 2. **Write the entry** to `docs/worklog/YYYY-MM-DD-<slug>.md` using
    `docs/worklog/template.md`. Slug = a few words on the session's theme.
-   Convert relative dates to absolute.
+   Convert relative dates to absolute. Populate the mandatory **Cog execution
+   evidence** from the actual graph: id, initial render, claim/close outputs,
+   note sequences/topics, complete status, and final render.
 3. **Update `docs/backlog.md`** — move finished items out, add new open/deferred/
    flagged ones with status (`IN-FLIGHT`/`READY`/`DEFERRED`/`NEEDS-DECISION`) and
    a reason. Cross-link ADRs and specs.
 4. **Link, don't duplicate** — point at ADRs for rationale and the backlog for
    open work; the worklog narrates, it does not restate them.
+5. **Validate evidence** with `scripts/check-cog-worklog.sh <worklog>`. Do not
+   hand off a feature worklog that fails.
 
 ## Constraints
 

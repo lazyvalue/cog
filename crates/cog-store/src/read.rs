@@ -205,14 +205,30 @@ impl Store {
     /// topic string is treated as no filter. Returns the notes of a tombstoned
     /// node too — its log is retained.
     pub fn node_notes(&self, node: &HashId, topic: Option<&str>) -> Result<Vec<LogEntry>> {
+        self.owner_notes("node", node.as_str(), topic)
+    }
+
+    /// A graph's directly-owned notes — its log filtered to `kind='note'`,
+    /// ordered by `seq` (spec-notes). An optional `topic` filters to a single
+    /// topic; an empty topic string is treated as no filter.
+    pub fn graph_notes(&self, graph: &HashId, topic: Option<&str>) -> Result<Vec<LogEntry>> {
+        self.owner_notes("graph", graph.as_str(), topic)
+    }
+
+    fn owner_notes(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        topic: Option<&str>,
+    ) -> Result<Vec<LogEntry>> {
         let topic = topic.filter(|t| !t.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT seq, at, actor, kind, topic, data FROM log_entries
-             WHERE owner_kind = 'node' AND owner_id = ?1 AND kind = 'note'
-             AND (?2 IS NULL OR topic = ?2)
+             WHERE owner_kind = ?1 AND owner_id = ?2 AND kind = 'note'
+             AND (?3 IS NULL OR topic = ?3)
              ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![node.as_str(), topic], |r| {
+        let rows = stmt.query_map(params![owner_kind, owner_id, topic], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -242,7 +258,7 @@ impl Store {
     /// Groups are ordered by node creation order; notes within a group by `seq`.
     /// A node with no matching note is omitted. An optional `topic` (empty =
     /// absent) filters every group.
-    pub fn graph_notes(&self, graph: &HashId, topic: Option<&str>) -> Result<Vec<NoteGroup>> {
+    pub fn graph_node_notes(&self, graph: &HashId, topic: Option<&str>) -> Result<Vec<NoteGroup>> {
         let topic = topic.filter(|t| !t.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT n.id, n.name, le.seq, le.at, le.actor, le.kind, le.topic, le.data

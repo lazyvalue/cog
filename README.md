@@ -28,8 +28,9 @@ command reference and a set of copy-paste workflows. For design detail see
 - **Output / Inputs** — a node attaches an opaque JSON **output** when it closes; a
   successor reads its **inputs** (predecessors' outputs). Pull model; cog routes,
   never interprets.
-- **Note** — an operator-authored log entry on a node, tagged with a **topic** and
-  carrying opaque JSON. The curated channel for deviations and progress.
+- **Note** — an operator-authored log entry on a graph or node, tagged with a
+  **topic** and carrying opaque JSON. The curated channel for deviations and
+  progress.
 - **Lease** — the expiry on a claim. A claimed node whose lease passes without a
   heartbeat is reclaimed to open, so a dead worker never holds a node forever.
 - **Sealed / Prototype** — operator flags on a graph: *sealed* rejects all mutation;
@@ -123,7 +124,9 @@ Global flags (any command): `--server`/`COG_ADDR`, `--actor`/`COG_ACTOR`,
 | `cog graph nodes <id> [--include-tombstoned]` | List nodes. |
 | `cog graph edges <id>` | List edges. |
 | `cog graph log <id>` | Full append-only log (system events + notes). |
-| `cog graph read-notes <id> [--topic <t>]` | Notes across the graph, grouped by node. |
+| `cog graph add-note <id> --topic <t> --data <json>` | Attach a note directly to the graph; returns its `LogEntry`. |
+| `cog graph read-notes <id> [--topic <t>]` | The graph's own notes as `[LogEntry]`, optionally filtered. |
+| `cog graph read-node-notes <id> [--topic <t>]` | Node-owned notes as `[{node, name, notes}]`, grouped by node. |
 | `cog graph render <id> [--mermaid] [--frontiers]` | Draw the graph. Default: ascii tree with frontier tags. `--frontiers`: one wave per row. `--mermaid`: flowchart. Raw text. |
 | `cog graph import <spec>` | Create a whole graph (nodes + edges) in one call from JSON. |
 | `cog graph seal <id>` / `cog graph unseal <id>` | Lock / unlock all mutation. |
@@ -148,8 +151,8 @@ Global flags (any command): `--server`/`COG_ADDR`, `--actor`/`COG_ACTOR`,
 | `cog node close <id> --resolution <done\|failed\|abandoned> [--output <json>]` | Close a node, optionally attaching its result. |
 | `cog node inputs <id>` | Predecessors' outputs — this node's inputs. |
 | `cog node log <id>` | The node's append-only log. |
-| `cog node add-note <id> --topic <t> --data <json>` | Attach an operator note. |
-| `cog node read-notes <id> [--topic <t>]` | The node's notes, optionally filtered. |
+| `cog node add-note <id> --topic <t> --data <json>` | Attach an operator note; returns its `LogEntry`. |
+| `cog node read-notes <id> [--topic <t>]` | The node's notes as `[LogEntry]`, optionally filtered. |
 
 ### edge
 
@@ -167,6 +170,16 @@ Global flags (any command): `--server`/`COG_ADDR`, `--actor`/`COG_ACTOR`,
 ---
 
 ## Workflows
+
+Claude Code agents making non-trivial feature or process changes must follow the
+canonical self-hosting policy in [`CLAUDE.md`](CLAUDE.md): create and show a Cog
+graph before tracked-file edits, execute by claiming and closing its nodes, and
+record final evidence in a worklog. `AGENTS.md` is a compatibility bridge for
+other agent hosts. Validate the evidence with:
+
+```sh
+scripts/check-cog-worklog.sh docs/worklog/<feature>.md
+```
 
 ### 1. Build a plan graph
 
@@ -225,18 +238,34 @@ cog node claim-next "$G" --with-inputs
 ### 4. Record deviations and progress with notes
 
 Notes are the durable record of how reality diverged from the plan. Pick your own
-topics; filter on them later.
+topics; filter on them later. Ownership says what the note is about: use a graph
+note for context shared by the whole body of work, and a node note for context
+specific to one unit.
 
 ```sh
 cog node add-note "$id" --topic deviation --data '{"why":"api changed, added retry"}'
 cog node add-note "$id" --topic progress  --data '{"pct":50}'
+cog graph add-note "$G" --topic decision --data '{"why":"applies to the whole graph"}'
 
 cog node read-notes "$id" --topic deviation
-cog graph read-notes "$G" --topic deviation    # every node's deviations, grouped
+cog graph read-notes "$G" --topic decision       # notes about the graph itself
+cog graph read-node-notes "$G" --topic deviation # every node's deviations, grouped
 ```
 
-Topics are opaque, ≤64 chars, no newline. Notes respect the seal (a sealed graph
-rejects `add-note` like any mutation).
+Each add returns the appended `{seq, at, actor, kind:"note", topic, data}` entry.
+The same entry appears in its owner's full `graph log` or `node log`, interleaved
+with system events in authoritative `seq` order. `read-notes` is owner-local and
+note-only; `graph read-node-notes` is the separate cross-node aggregation.
+
+Notes are immutable history: there is no edit, delete, or move. Graph notes may be
+added to open or complete graphs and prototypes; node notes may be added while the
+node is open, claimed, or closed. Both require opaque JSON `--data` (use `{}` for
+an empty payload), and both respect the seal. Graph-note history is specific to
+that graph and is not copied by `graph clone` or `graph import`.
+
+Topics are opaque, non-empty labels of at most 64 characters with no newline.
+Compatibility: `graph read-notes` now means notes owned by the graph itself. Code
+that used its former grouped-node response must use `graph read-node-notes`.
 
 ### 5. Observe
 
@@ -267,8 +296,9 @@ cog graph clone "$G" "$NEW"           # copy its non-omega nodes + edges to wire
   (all workable nodes claimed, or the graph is done). Branch on it, don't treat it
   as failure.
 - **Sealing blocks everything**, including `add-note`. Unseal to mutate.
-- **A note is a log entry** — it also appears in `node log` / `graph log`;
-  `read-notes` is the note-only, topic-filtered, grouped view.
+- **A note is a log entry** — it also appears in its owner's `node log` or
+  `graph log`; `read-notes` is the owner-local, note-only view, while
+  `graph read-node-notes` is the grouped cross-node view.
 - **Durability** — `cogd` checkpoints on SIGTERM. Do not delete a live db's `-wal` /
   `-shm` sidecars. Force a checkpoint with `cog admin checkpoint`.
 - **Frontiers are a planning layering**, not the runtime schedule — a node is

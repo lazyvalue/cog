@@ -33,6 +33,44 @@ The graph substrate is specified in
 
 ## Workflow (docs & specs)
 
+### Mandatory Cog self-hosting (canonical policy)
+
+This section is the canonical agent policy for this Claude Code repository. It
+applies to every request to specify, plan, implement, or otherwise make a
+non-trivial product or process change. The user's request authorizes creation of
+the planning graph; do not require a second approval unless the scope itself is
+ambiguous.
+
+1. **Preflight before edits.** Before editing any tracked file, confirm `cogd` is
+   reachable and create or import a Cog graph for the work. Use actor
+   `claude-code` for mutations.
+2. **Show the plan.** Report the graph id and
+   `cog graph render <id> --frontiers` output to the user before implementation.
+3. **Model real execution.** Nodes are independently verifiable units; edges are
+   actual prerequisites; every terminal work node must lead to omega.
+4. **Execute through Cog.** Claim a ready node before starting its unit, keep
+   long claims alive with heartbeats, and close it only after verification with
+   meaningful JSON output. Release work that cannot continue.
+5. **Keep Cog authoritative.** Re-read status, ready nodes, inputs, logs, and notes
+   rather than relying on conversation memory. Update the graph before doing
+   newly discovered work.
+6. **Record reality.** Put cross-cutting decisions and deviations on the graph;
+   use node notes when they concern one unit only. Never silently diverge from
+   the graph.
+7. **Prove completion.** An empty ready set is not completion. Claim and close
+   omega, confirm `cog graph status <id>` is `complete`, and capture the final
+   frontier render.
+8. **Leave evidence.** Create or update a worklog from
+   `docs/worklog/template.md`, run
+   `scripts/check-cog-worklog.sh <worklog>`, and include the graph id, final
+   status, and final render in the handoff.
+
+Claude's TodoWrite, task lists, prose plans, or any host plan tool may supplement
+Cog but must never replace it. If Cog is unavailable or the graph cannot be
+created, stop before editing tracked files and surface the prerequisite. Do not
+fabricate progress or reconstruct a graph after implementation. The user may
+explicitly opt out for a particular request.
+
 - `/spec` — a round-based interview that drives every open decision to a settled
   answer, sharpens `DOMAIN.md` and records ADRs inline, and writes the spec under
   `docs/specs/`.

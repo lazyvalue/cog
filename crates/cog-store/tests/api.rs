@@ -775,6 +775,60 @@ fn add_note_rejects_an_invalid_topic() {
 }
 
 #[test]
+fn graph_note_is_owned_by_graph_and_appears_in_its_log() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+
+    let entry = s
+        .add_graph_note("operator", &g.id, "decision", &json!({"why": "shared context"}))
+        .unwrap();
+    assert_eq!(entry.actor, "operator");
+    assert_eq!(entry.kind, "note");
+    assert_eq!(entry.topic.as_deref(), Some("decision"));
+    assert_eq!(entry.data, json!({"why": "shared context"}));
+
+    let notes = s.graph_notes(&g.id, None).unwrap();
+    assert_eq!(notes, vec![entry.clone()]);
+    assert!(s.graph_log(&g.id).unwrap().contains(&entry));
+    assert!(s.node_notes(&g.omega, None).unwrap().is_empty());
+}
+
+#[test]
+fn graph_notes_filter_topic_and_empty_means_unfiltered() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    s.add_graph_note(ACTOR, &g.id, "decision", &json!({"i": 0})).unwrap();
+    s.add_graph_note(ACTOR, &g.id, "progress", &json!({"i": 1})).unwrap();
+
+    assert_eq!(s.graph_notes(&g.id, None).unwrap().len(), 2);
+    assert_eq!(s.graph_notes(&g.id, Some("")).unwrap().len(), 2);
+    let decisions = s.graph_notes(&g.id, Some("decision")).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].data, json!({"i": 0}));
+}
+
+#[test]
+fn graph_note_rejects_absent_sealed_and_invalid_topic() {
+    let mut s = store();
+    let ghost = cog_core::HashId::from_stored("nope");
+    assert!(matches!(
+        s.add_graph_note(ACTOR, &ghost, "t", &json!({})),
+        Err(Error::NotFound("graph"))
+    ));
+
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    assert!(matches!(
+        s.add_graph_note(ACTOR, &g.id, "", &json!({})),
+        Err(Error::InvalidTopic(_))
+    ));
+    s.seal(ACTOR, &g.id).unwrap();
+    assert!(matches!(
+        s.add_graph_note(ACTOR, &g.id, "t", &json!({})),
+        Err(Error::Sealed)
+    ));
+}
+
+#[test]
 fn node_notes_filters_by_topic_and_treats_empty_as_absent() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
@@ -796,7 +850,7 @@ fn node_notes_filters_by_topic_and_treats_empty_as_absent() {
 }
 
 #[test]
-fn graph_notes_groups_by_node_in_creation_order() {
+fn graph_node_notes_groups_by_node_in_creation_order() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
@@ -809,7 +863,7 @@ fn graph_notes_groups_by_node_in_creation_order() {
     s.add_note(ACTOR, &a.id, "t", &json!({"a": 0})).unwrap();
     s.add_note(ACTOR, &a.id, "t", &json!({"a": 1})).unwrap();
 
-    let groups = s.graph_notes(&g.id, None).unwrap();
+    let groups = s.graph_node_notes(&g.id, None).unwrap();
     // Two groups, ordered by node creation order (a before b); c omitted.
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].node, a.id);
@@ -824,7 +878,7 @@ fn graph_notes_groups_by_node_in_creation_order() {
 }
 
 #[test]
-fn graph_notes_omits_tombstoned_nodes_and_filters_by_topic() {
+fn graph_node_notes_omits_tombstoned_nodes_and_filters_by_topic() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
@@ -835,14 +889,19 @@ fn graph_notes_omits_tombstoned_nodes_and_filters_by_topic() {
 
     // Tombstoning b drops its group entirely.
     s.tombstone_node(ACTOR, &b.id).unwrap();
-    let all = s.graph_notes(&g.id, None).unwrap();
+    let all = s.graph_node_notes(&g.id, None).unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].node, a.id);
 
     // Topic filter applies per group; empty topic == no filter.
-    let dev = s.graph_notes(&g.id, Some("deviation")).unwrap();
+    let dev = s.graph_node_notes(&g.id, Some("deviation")).unwrap();
     assert_eq!(dev.len(), 1);
     assert_eq!(dev[0].notes.len(), 1);
     assert_eq!(dev[0].notes[0].topic.as_deref(), Some("deviation"));
-    assert_eq!(s.graph_notes(&g.id, Some("")).unwrap()[0].notes.len(), 2);
+    assert_eq!(
+        s.graph_node_notes(&g.id, Some("")).unwrap()[0]
+            .notes
+            .len(),
+        2
+    );
 }

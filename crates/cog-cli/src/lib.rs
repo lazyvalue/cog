@@ -112,8 +112,24 @@ pub enum GraphCmd {
     Edges { id: String },
     /// Read a graph's log.
     Log { id: String },
-    /// Read a graph's notes, optionally filtered by topic.
+    /// Add a note directly to a graph.
+    AddNote {
+        id: String,
+        /// The note's topic (a short label).
+        #[arg(long)]
+        topic: String,
+        /// Note data: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        data: String,
+    },
+    /// Read notes owned directly by a graph, optionally filtered by topic.
     ReadNotes {
+        id: String,
+        #[arg(long)]
+        topic: Option<String>,
+    },
+    /// Read notes owned by a graph's nodes, grouped by node.
+    ReadNodeNotes {
         id: String,
         #[arg(long)]
         topic: Option<String>,
@@ -441,10 +457,24 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
         }
         GraphCmd::Edges { id } => get(format!("/v1/graph/{id}/edges")),
         GraphCmd::Log { id } => get(format!("/v1/graph/{id}/log")),
+        GraphCmd::AddNote { id, topic, data } => {
+            cog_core::validate_topic(topic).map_err(|e| anyhow::anyhow!("invalid topic: {e}"))?;
+            post(
+                "/v1/graph/add-note",
+                json!({ "graph": id, "topic": topic, "data": resolve_json_input(data)? }),
+            )
+        }
         GraphCmd::ReadNotes { id, topic } => {
             let path = match topic {
                 Some(topic) => format!("/v1/graph/{id}/notes?topic={}", encode_query(topic)),
                 None => format!("/v1/graph/{id}/notes"),
+            };
+            get(path)
+        }
+        GraphCmd::ReadNodeNotes { id, topic } => {
+            let path = match topic {
+                Some(topic) => format!("/v1/graph/{id}/node-notes?topic={}", encode_query(topic)),
+                None => format!("/v1/graph/{id}/node-notes"),
             };
             get(path)
         }
@@ -1180,6 +1210,16 @@ mod tests {
 
     #[test]
     fn maps_graph_read_notes() {
+        let add = req_of(&[
+            "cog", "graph", "add-note", "g1", "--topic", "decision", "--data", "{\"why\":\"x\"}",
+        ]);
+        assert_eq!(add.method, Method::Post);
+        assert_eq!(add.path, "/v1/graph/add-note");
+        assert_eq!(
+            add.body.unwrap(),
+            json!({ "graph": "g1", "topic": "decision", "data": { "why": "x" } })
+        );
+
         let with = req_of(&["cog", "graph", "read-notes", "g1", "--topic", "deviation"]);
         assert_eq!(with.method, Method::Get);
         assert_eq!(with.path, "/v1/graph/g1/notes?topic=deviation");
@@ -1189,6 +1229,12 @@ mod tests {
         assert_eq!(without.method, Method::Get);
         assert_eq!(without.path, "/v1/graph/g1/notes");
         assert_eq!(without.body, None);
+
+        let grouped = req_of(&[
+            "cog", "graph", "read-node-notes", "g1", "--topic", "a&b",
+        ]);
+        assert_eq!(grouped.method, Method::Get);
+        assert_eq!(grouped.path, "/v1/graph/g1/node-notes?topic=a%26b");
     }
 
     #[test]

@@ -673,6 +673,41 @@ impl Store {
         })
     }
 
+    /// Append an operator note directly to a graph's log (spec-notes). Allowed
+    /// on open or complete graphs and prototypes; rejected when the graph is
+    /// absent or sealed. Returns the appended entry.
+    pub fn add_graph_note(
+        &mut self,
+        actor: &str,
+        graph: &HashId,
+        topic: &str,
+        data: &Value,
+    ) -> Result<LogEntry> {
+        cog_core::validate_topic(topic).map_err(Error::InvalidTopic)?;
+        let at = now_ns();
+        let tx = self.write_tx()?;
+        ensure_not_sealed(&tx, graph.as_str())?;
+        let seq = append_log(
+            &tx,
+            "graph",
+            graph.as_str(),
+            at,
+            actor,
+            "note",
+            Some(topic),
+            data,
+        )?;
+        tx.commit()?;
+        Ok(LogEntry {
+            seq,
+            at,
+            actor: actor.to_string(),
+            kind: "note".to_string(),
+            topic: Some(topic.to_string()),
+            data: data.clone(),
+        })
+    }
+
     /// Extend a claimed node's lease to `now + LEASE_TTL_NS` (spec-ops). Errors
     /// with `Conflict` if the node is not currently claimed. Logs a `heartbeat`
     /// event to the node and its graph.

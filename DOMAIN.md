@@ -39,9 +39,10 @@ The outputs of a node's predecessors, gathered by following its incoming edges.
 _Avoid_: dependencies, args, upstream
 
 **Note**:
-An operator-authored log entry on a node, tagged with a **topic** and carrying
-opaque JSON. Cog never interprets the topic or the data. Distinct from the
-system-generated log entries a mutation writes.
+An operator-authored log entry on a graph or node, tagged with a **topic** and
+carrying opaque JSON. Its owner is the thing the note is about. Cog never
+interprets the topic or the data. Distinct from the system-generated log entries
+a mutation writes.
 _Avoid_: update, comment, annotation, message
 
 **Topic**:

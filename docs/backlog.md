@@ -28,11 +28,11 @@ Status legend: `IN-FLIGHT` · `READY` · `DEFERRED` · `NEEDS-DECISION`
 - **Node I/O** — `spec-io` ACTIVE: **output** on `close --output`, **`node inputs`**
   (predecessors' outputs), opt-in **`claim-next --with-inputs`** bundle. The
   communication half — results flow along the edges. Verified end to end.
-- **Notes** — `spec-notes` ACTIVE: operator-authored **notes** on a node
-  (`node add-note --topic --data`), read filtered + grouped by node
-  (`node read-notes`, `graph read-notes`). A note is a `kind="note"` log entry with
-  a **topic**; **actor** promoted to a first-class log column. Subsumes the
-  deviation view and log filtering. Verified end to end.
+- **Notes** — `spec-notes` ACTIVE: operator-authored **notes** on a graph or node
+  (`graph|node add-note --topic --data`), with owner-local reads and a cross-node
+  graph read (`graph read-node-notes`). A note is a `kind="note"` log entry with a
+  **topic**; **actor** is a first-class log column. Subsumes the deviation view
+  and log filtering. Verified end to end.
 
 ## Open
 

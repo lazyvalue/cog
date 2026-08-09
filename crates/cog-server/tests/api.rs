@@ -830,7 +830,48 @@ fn add_note_returns_entry_and_reads_filter_by_topic() {
 }
 
 #[test]
-fn graph_notes_groups_by_node() {
+fn graph_note_add_and_read_are_owner_local() {
+    let base = spawn_server();
+    let client = Client::new();
+
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let resp = post(
+        &client,
+        &base,
+        "/v1/graph/add-note",
+        "opr",
+        json!({"graph": gid, "topic": "decision", "data": {"why": "shared context"}}),
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let entry: Value = resp.json().unwrap();
+    assert_eq!(entry["actor"], "opr");
+    assert_eq!(entry["kind"], "note");
+    assert_eq!(entry["topic"], "decision");
+
+    let notes: Vec<Value> = client
+        .get(format!("{base}/v1/graph/{gid}/notes?topic=decision"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["data"]["why"], "shared context");
+
+    let node_groups: Vec<Value> = client
+        .get(format!("{base}/v1/graph/{gid}/node-notes"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(node_groups.is_empty(), "a graph note is not a node note");
+}
+
+#[test]
+fn graph_node_notes_groups_by_node() {
     let base = spawn_server();
     let client = Client::new();
 
@@ -846,7 +887,7 @@ fn graph_notes_groups_by_node() {
 
     post(&client, &base, "/v1/node/add-note", "opr", json!({"node": nid, "topic": "t", "data": {"n": 1}}));
 
-    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/notes")).send().unwrap().json().unwrap();
+    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/node-notes")).send().unwrap().json().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["node"], nid);
     assert_eq!(groups[0]["name"], "task-1");
@@ -855,8 +896,40 @@ fn graph_notes_groups_by_node() {
     assert_eq!(notes[0]["topic"], "t");
 
     // A non-matching topic filter drops the group.
-    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/notes?topic=nope")).send().unwrap().json().unwrap();
+    let groups: Vec<Value> = client.get(format!("{base}/v1/graph/{gid}/node-notes?topic=nope")).send().unwrap().json().unwrap();
     assert!(groups.is_empty());
+}
+
+#[test]
+fn graph_add_note_rejects_sealed_graph_and_invalid_topic() {
+    let base = spawn_server();
+    let client = Client::new();
+    let graph: Value = post(&client, &base, "/v1/graph/create", "a", json!({"name": "g", "description": "d"}))
+        .json()
+        .unwrap();
+    let gid = graph["id"].as_str().unwrap().to_string();
+
+    let resp = post(
+        &client,
+        &base,
+        "/v1/graph/add-note",
+        "opr",
+        json!({"graph": gid, "topic": "", "data": {}}),
+    );
+    assert_error(resp, StatusCode::BAD_REQUEST, "invalid_topic");
+
+    assert_eq!(
+        post(&client, &base, "/v1/graph/seal", "a", json!({"id": gid})).status(),
+        StatusCode::OK
+    );
+    let resp = post(
+        &client,
+        &base,
+        "/v1/graph/add-note",
+        "opr",
+        json!({"graph": gid, "topic": "t", "data": {}}),
+    );
+    assert_error(resp, StatusCode::CONFLICT, "sealed");
 }
 
 #[test]

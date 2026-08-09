@@ -1,6 +1,6 @@
 ---
 name: implement
-description: Implement an approved spec — build the code, keep the spec and glossary current, note deviations, and drive the build/test/review loop. Use when the user asks to implement, build, or code up a spec or a part of one.
+description: Implement an approved spec — build the code, keep the README, spec, and glossary current, note deviations, and drive the build/test/review loop. Use when the user asks to implement, build, or code up a spec or a part of one.
 ---
 
 # Implement
@@ -11,12 +11,13 @@ is cog's whole premise.
 
 ## Driving a cog graph
 
-When the work has been planned into a **cog graph** (via `/plan`), execute the
-graph rather than working freehand — this makes parallelism explicit and records
-progress and deviations durably. This is cog running cog's own work.
+Every non-trivial implementation must be planned into a **cog graph** before
+tracked-file edits (via `/plan` or an equivalent import), per root `CLAUDE.md`.
+Execute that graph rather than working freehand. If no graph exists, create and
+show it first; if Cog is unavailable, stop. Never reconstruct one afterward.
 
-Preconditions: a running `cogd` (see `/plan`); use an actor id (your agent name)
-for claims. Loop until the graph is `Complete` — its omega closes:
+Preconditions: a running `cogd` (see `/plan`); use actor `claude-code` for claims.
+Loop until the graph is `Complete` — its omega closes:
 
 1. **Read the frontier.** `cog graph ready <graph>` is exactly the tasks that can
    run now.
@@ -26,20 +27,19 @@ for claims. Loop until the graph is `Complete` — its omega closes:
    below on the node's `description` / `done_when`. One subagent per ready node
    exploits the frontier. When two ready nodes may touch the same files, serialize
    them or give each subagent an isolated worktree.
-3. **Record the outcome.** On success, `cog node close <node> --resolution done`.
-   On failure, `cog node close <node> --resolution failed` (or release it) and
-   surface why. The graph log keeps the record either way.
-4. **Deviate explicitly.** If a unit reveals new work or a wrong dependency, change
-   the graph — `cog node add` / `cog edge add` / `cog edge remove` — and note it.
-   The graph is meant to be mutated as reality diverges from the plan; that record
-   is the reason cog exists.
+3. **Record the outcome.** On success, close the node with `--resolution done`
+   and meaningful `--output <json>`. On failure, close it as `failed` with useful
+   output (or release it) and surface why. The graph log keeps either record.
+4. **Deviate explicitly.** If a unit reveals new work or a wrong dependency,
+   change the graph before doing it — `cog node add` / `cog edge add` /
+   `cog edge remove` — and add a graph note. Use a node note for a local
+   deviation. That record is the reason cog exists.
 5. Recompute the frontier and continue. When only omega remains ready, claim and
    close it — the graph is `Complete`.
 
 Each node's execution still follows the per-unit loop (boundary tests first,
-build/check/`/code-review`, deviations noted): the graph orchestrates, the loop is
-what happens inside each node. Without a graph, implement the spec directly, as
-below.
+build/check/`/code-review`, deviations noted): the graph orchestrates, and the
+loop is what happens inside each node.
 
 ## Read first
 
@@ -107,11 +107,32 @@ Implementation always diverges from the plan somewhere. Handle it explicitly:
 - Flip status markers as pieces land: `DRAFT` → `ACTIVE` → `SHIPPED`.
 - Update the spec's `Last updated` and Revision History whenever the spec changes.
 
+## Keep the README current
+
+Every new feature must update root `README.md` in the same implementation. Treat
+the README change as part of the feature's acceptance criteria, not optional
+cleanup after code completion. Do not close the feature's final work node or omega
+until the README accurately covers the shipped behavior.
+
+Audit the existing README before editing so information lands in the right place
+without duplication. At minimum, document each applicable surface:
+
+- the feature's user-facing concept and why it exists;
+- new or changed CLI commands and important response shapes;
+- one copy-paste workflow showing normal use;
+- constraints, lifecycle behavior, and compatibility or migration changes that
+  could surprise an existing user.
+
+Verify command names and examples against the implemented CLI. If a feature is
+strictly internal, still update the README's architecture/development guidance so
+the new capability is discoverable to maintainers.
+
 ## Hand off
 
 - Report what is actually green versus assumed — honestly, including what was
   skipped or is unverified.
-- Offer `/worklog` to checkpoint the session and update `docs/backlog.md`.
+- Run `/worklog`, validate it with `scripts/check-cog-worklog.sh`, and report the
+  graph id, complete status, and final frontier render.
 
 ## Guardrails
 

@@ -15,6 +15,8 @@ closing its nodes.
 
 ## Preconditions
 
+- Read the canonical mandatory workflow in root `CLAUDE.md`. A host todo list is
+  not the plan of record.
 - A running `cogd` — the `cog` client talks to it. If `cog graph list` fails with
   "no cog server", start one (`cogd --db <path> &`) or ask the user to.
 - Read the spec (its `Builds On`, `DOMAIN.md` terms, cited ADRs) so the tasks match
@@ -26,21 +28,24 @@ closing its nodes.
    verifiable. Cut *along dependencies and parallelism*: two units that can run at
    the same time must share no edge; add an edge only when one unit genuinely needs
    another's result. Aim for the smallest set of meaningful units, not the most.
-2. **Present the plan.** List the nodes (title + one line), the dependency edges,
-   and the resulting **parallel frontier** — what starts at once, what each closure
-   unlocks. Get the user's approval; revise on feedback. Do not build the graph
-   until approved.
-3. **Materialize in cog** with the `cog` client:
+2. **Present the plan.** List the nodes (title + one line), dependency edges, and
+   resulting **parallel frontier** — what starts at once and what each closure
+   unlocks. The request to plan/implement authorizes materialization; ask for an
+   additional approval only if the proposed plan expands or leaves the requested
+   scope ambiguous.
+3. **Materialize in cog before tracked-file edits** with actor `claude-code`:
    - `cog graph create "<name>" --description "<goal>"` — capture the graph id and
      its `omega`.
-   - For each unit, `cog node add <graph> --content <json>` (inline, `@file`, or
-     `-`) — capture each node id. Use the content convention below.
+   - For each unit, `cog node add <graph> --name "<name>" --content <json>`
+     (inline, `@file`, or `-`) — capture each node id. Use the content convention
+     below.
    - For each dependency, `cog edge add <graph> <from> <to>`.
    - Wire every terminal unit (no dependents) to omega:
      `cog edge add <graph> <terminal> <omega>` — so the graph completes when the
      work does and nothing is a silent island.
-4. **Hand off.** Report the graph id and the ready set (`cog graph ready <graph>`).
-   The next step is `/implement <graph-id>`.
+4. **Show the materialized plan.** Report the graph id and
+   `cog graph render <graph> --frontiers` before implementation. The next step is
+   `/implement <graph-id>`.
 
 ## Node content
 
@@ -66,4 +71,5 @@ subagent that does not see the rest of the graph.
 - One meaningful, independently-verifiable unit per node; don't shatter the work
   into trivia.
 - Don't invent scope beyond the spec; surface gaps instead.
-- `/plan` builds the graph; it does not run the tasks. Execution is `/implement`.
+- `/plan` builds and shows the graph; it does not run tasks. Execution is
+  `/implement`.

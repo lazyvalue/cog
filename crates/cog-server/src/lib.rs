@@ -61,6 +61,7 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/graph/unprototype", post(graph_unprototype))
         .route("/v1/graph/clone", post(graph_clone))
         .route("/v1/graph/import", post(graph_import))
+        .route("/v1/graph/add-note", post(graph_add_note))
         .route("/v1/node/add", post(node_add))
         .route("/v1/node/claim-next", post(node_claim_next))
         .route("/v1/node/edit", post(node_edit))
@@ -85,6 +86,7 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/graph/:id/edges", get(graph_edges))
         .route("/v1/graph/:id/log", get(graph_log))
         .route("/v1/graph/:id/notes", get(graph_notes))
+        .route("/v1/graph/:id/node-notes", get(graph_node_notes))
         .route("/v1/graph/:id/render", get(graph_render))
         .route("/v1/node/:id", get(node_get))
         .route("/v1/node/:id/inputs", get(node_inputs))
@@ -312,8 +314,15 @@ struct NodeClose {
 }
 
 #[derive(Deserialize)]
-struct AddNote {
+struct NodeAddNote {
     node: HashId,
+    topic: String,
+    data: Value,
+}
+
+#[derive(Deserialize)]
+struct GraphAddNote {
+    graph: HashId,
     topic: String,
     data: Value,
 }
@@ -423,6 +432,13 @@ async fn graph_clone(State(state): State<AppState>, headers: HeaderMap, body: By
         .map(|(src, new)| (src.as_str().to_string(), Value::from(new.as_str())))
         .collect();
     Ok(Json(Value::Object(map)).into_response())
+}
+
+async fn graph_add_note(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let req: GraphAddNote = parse(&body)?;
+    let entry = lock(&state).add_graph_note(&actor, &req.graph, &req.topic, &req.data)?;
+    Ok(Json(entry).into_response())
 }
 
 async fn node_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
@@ -548,7 +564,7 @@ async fn node_close(State(state): State<AppState>, headers: HeaderMap, body: Byt
 
 async fn node_add_note(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
-    let req: AddNote = parse(&body)?;
+    let req: NodeAddNote = parse(&body)?;
     let entry = lock(&state).add_note(&actor, &req.node, &req.topic, &req.data)?;
     Ok(Json(entry).into_response())
 }
@@ -643,15 +659,27 @@ async fn graph_log(State(state): State<AppState>, Path(id): Path<String>) -> Api
     Ok(Json(log).into_response())
 }
 
-/// A graph's notes, grouped by node (spec-notes). Optional `?topic=<t>` filter; an
-/// absent or empty topic means no filter. A read, so no actor.
+/// Notes owned directly by a graph (spec-notes). Optional `?topic=<t>` filter;
+/// an absent or empty topic means no filter. A read, so no actor.
 async fn graph_notes(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<NotesQuery>,
 ) -> ApiResult {
     let topic = q.topic.as_deref().filter(|t| !t.is_empty());
-    let groups = lock(&state).graph_notes(&HashId::from_stored(id), topic)?;
+    let notes = lock(&state).graph_notes(&HashId::from_stored(id), topic)?;
+    Ok(Json(notes).into_response())
+}
+
+/// Notes owned by a graph's live nodes, grouped by node (spec-notes). Optional
+/// `?topic=<t>` filter; an absent or empty topic means no filter.
+async fn graph_node_notes(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult {
+    let topic = q.topic.as_deref().filter(|t| !t.is_empty());
+    let groups = lock(&state).graph_node_notes(&HashId::from_stored(id), topic)?;
     Ok(Json(groups).into_response())
 }
 

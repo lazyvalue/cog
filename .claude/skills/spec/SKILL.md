@@ -19,7 +19,8 @@ Prefer the most architecturally correct, modular, and sustainable design. Cog's 
 
 ## Read first
 
-- `CLAUDE.md` — conventions and invariants.
+- `CLAUDE.md` — conventions, invariants, and the mandatory Cog preflight. Create
+  and show the spec-work graph before making tracked-file edits.
 - `DOMAIN.md` — the glossary / ubiquitous language. May not exist yet; create it lazily (see below).
 - `docs/specs/` — existing specs. Revise the authoritative one; do not duplicate it.
 - `docs/decisions/` — existing ADRs. Do not contradict one without naming the conflict.

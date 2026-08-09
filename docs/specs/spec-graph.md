@@ -89,10 +89,11 @@ remove edge, edit node content. Rules:
 - A `Sealed` graph rejects every mutation until the operator unseals it.
 
 **Records.** Every structural mutation and every status transition appends an
-entry to the graph log. A node's own updates — its transitions and arbitrary
-per-node notes — append to its node log. Transitions therefore appear in both, by
-design ([ADR-0002](../decisions/0002-graph-log-single-deviation-timeline.md)).
-Logs are append-only and never edited.
+entry to the graph log. Notes about the graph append directly to that log. A
+node's own updates — its transitions and notes about that node — append to its
+node log. Transitions therefore appear in both, by design
+([ADR-0002](../decisions/0002-graph-log-single-deviation-timeline.md)). Logs are
+append-only and never edited.
 
 ## Data Model
 
