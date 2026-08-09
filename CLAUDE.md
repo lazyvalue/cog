@@ -48,6 +48,11 @@ The graph substrate is specified in
 `docs/decisions/0000-template.md`); `docs/backlog.md` holds open work. Read the
 backlog before starting.
 
+Reusable Claude Code integration assets for other projects live under
+`integrations/claude-code/`: `/cog-plan`, `/cog-execute`, and a mergeable
+`CLAUDE.md` fragment. Keep those generic; project-specific methodology stays in
+this repository's `.claude/skills/`.
+
 ## Build & run
 
 - `cargo check` / `cargo test` from the repo root.

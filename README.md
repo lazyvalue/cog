@@ -60,6 +60,33 @@ curl -s $COG_ADDR/v1/health                # {"status":"ok",...}
 `COG_ACTOR`, else it defaults to the OS user. Use a stable agent id so the log and
 notes say who did what.
 
+### Claude Code integration
+
+The repository includes a drop-in Claude Code layer under
+`integrations/claude-code/`: project skills for planning and executing Cog graphs,
+plus a `CLAUDE.md` fragment with the standing lifecycle rules. Install the skills
+in another project with:
+
+```sh
+mkdir -p .claude/skills
+cp -R /path/to/cog/integrations/claude-code/.claude/skills/cog-plan .claude/skills/
+cp -R /path/to/cog/integrations/claude-code/.claude/skills/cog-execute .claude/skills/
+```
+
+If the target project has no `CLAUDE.md`, copy the supplied one to its root. If it
+already has one, merge in the `# Cog orchestration` section so existing project
+instructions remain intact. Then use:
+
+```text
+/cog-plan implement the approved authentication spec
+/cog-execute <graph-id>
+```
+
+Claude Code discovers project skills from `.claude/skills/<name>/SKILL.md`; see
+the [Claude Code skills documentation](https://code.claude.com/docs/en/skills).
+The integration assumes `cog` is on `PATH` and a reachable `cogd` is configured
+as described above.
+
 ---
 
 ## Output & exit-code conventions (read this before scripting)
