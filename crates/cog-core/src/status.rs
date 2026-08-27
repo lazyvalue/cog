@@ -68,7 +68,7 @@ impl Status {
     }
 
     /// Parse a status from its stored string.
-    pub fn from_str(s: &str) -> Option<Status> {
+    pub fn parse(s: &str) -> Option<Status> {
         Status::ALL.into_iter().find(|st| st.as_str() == s)
     }
 }
@@ -93,8 +93,8 @@ mod tests {
     #[test]
     fn str_round_trips_for_every_inhabitant() {
         for s in Status::ALL {
-            assert_eq!(Status::from_str(s.as_str()), Some(s));
+            assert_eq!(Status::parse(s.as_str()), Some(s));
         }
-        assert_eq!(Status::from_str("bogus"), None);
+        assert_eq!(Status::parse("bogus"), None);
     }
 }

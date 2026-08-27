@@ -1,7 +1,7 @@
 # spec-server — cogd HTTP server
 
 **Status:** ACTIVE
-**Last updated:** 2026-08-06
+**Last updated:** 2026-08-25
 
 `cogd`, the server that owns `cog-store` and exposes it over a loopback HTTP API.
 It defines the wire protocol the `cog` client speaks (see `spec-cli`). Domain
@@ -56,8 +56,21 @@ status:
 Store `Error` variants map to the like-named codes; `bad_request` and
 `actor_required` originate in `cogd` before the store is reached.
 
-**Database.** Resolution: `--db` > `$COG_DB` > default `$XDG_DATA_HOME/cog/cog.db`.
+**Database.** Resolution: `--db` > `$COG_DB` > default `$HOME/.cog/cog.db`.
 `cogd` opens the store (running migrations) at startup.
+
+**Configuration.** At startup, `cogd` discovers the nearest `.cog.config` by
+walking upward from its current directory. The optional KDL
+`notes { valid-topics "…" }` setting becomes the store's authoritative allowlist
+for new note writes. Missing configuration leaves topics unrestricted. A
+malformed file, invalid configured topic, or duplicate configured topic fails
+startup rather than silently weakening the policy.
+
+**Configuration read.** `GET /v1/config/valid-topics` reports the policy loaded
+by the running server as `{restricted, valid_topics}`. A configured allowlist
+returns `restricted: true` and its deterministically sorted values. An
+unconfigured server returns `restricted: false` and an empty array. The read is
+authoritative for the running process; it does not re-read the file.
 
 **Lifecycle & bind.** `cogd` runs in the foreground until killed; daemonizing is
 the operator's job. It binds `127.0.0.1:7666` by default (`--addr` overrides), no
@@ -103,9 +116,11 @@ object; the rest return `{"ok":true}`.
 | `/graph/{id}/islands` | `[node id]` |
 | `/graph/{id}/nodes` | `[Node]` (excludes tombstoned; `?include_tombstoned=true`) |
 | `/graph/{id}/edges` | `[Edge]` |
-| `/graph/{id}/log` | `[LogEntry]` |
+| `/graph/{id}/log` | `[LogEntry]`; `?since=&limit=&kind=` (repeatable) filter, `?follow=true` streams SSE (see spec-ops) |
 | `/node/{id}` | `Node` |
-| `/node/{id}/log` | `[LogEntry]` |
+| `/node/{id}/log` | `[LogEntry]`; same `?since&limit&kind&follow` as the graph log |
+| `/config/valid-topics` | `{restricted: bool, valid_topics: [string]}` |
+| `/events` | `{cursor, events}`; `?since=&limit=&kind=&entity_kind=&topic=&address=` filters, `?follow=true` streams resumable SSE (see spec-events) |
 | `/health` | `{status, version}` |
 
 `/graphs` and `/graph/{id}/nodes` require the `list_graphs` / `list_nodes` store
@@ -129,6 +144,8 @@ None — request handling is stateless; all state lives in `cog-store`.
 - Mutations require `X-Cog-Actor`; reads never mutate.
 - The API is versioned under `/v1`.
 - `cogd` holds no state beyond the store handle; it is safe to restart.
+- Configuration is loaded once at startup; changing `.cog.config` requires a
+  restart.
 - Non-goals (other specs / later): authentication and remote access; a connection
   pool; daemonization; the client (`spec-cli`); prototypes.
 
@@ -139,3 +156,8 @@ None — request handling is stateless; all state lives in `cog-store`.
 - 2026-08-06 — ACTIVE — implemented as the `cog-server` crate (`cogd`, axum).
   `graph/edit` accepts a partial body (`name`/`description` optional) — the store's
   `edit_graph` now leaves a `None` field unchanged.
+- 2026-08-12 — ACTIVE — `cogd` discovers `.cog.config` and applies its optional
+  note-topic allowlist to the store.
+- 2026-08-12 — ACTIVE — added an effective valid-topic policy read for clients.
+- 2026-08-25 — ACTIVE — added `GET /v1/events` installation-wide recall and SSE
+  follow with `Last-Event-ID` resume (see spec-events).

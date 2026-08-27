@@ -1,7 +1,7 @@
 # spec-graph — Graph substrate
 
 **Status:** ACTIVE
-**Last updated:** 2026-08-06
+**Last updated:** 2026-08-09
 
 The foundational domain model: graphs of nodes joined by directional edges, the
 execution semantics over them, and the records they keep. Terms in **bold** are
@@ -33,6 +33,11 @@ owner; its schema, the CLI/JSON binding, prototypes (parameterized templates), a
 the server are sibling specs.
 
 ## Behaviors
+
+**Name.** Every graph carries a mandatory human-readable `name`, distinct from
+its immutable id and operator-facing description. The name is editable, is not
+interpreted by cog, and is used for display. Legacy empty names fall back to the
+graph id when rendered. Nodes carry the same kind of human-readable label.
 
 **Identity.** A node id is `hash(content | creator | created-ns | nonce)` —
 SHA-256, rendered base36 with a short prefix. `content` stands in for beads'
@@ -173,3 +178,6 @@ operator- or prototype-defined custom statuses.
   `cog-store` (schema, mutations, derivation views). Deviations from the initial
   draft: node/graph ids are domain-separated by a leading kind tag; the
   human-facing id prefix is empty for now (deferred).
+- 2026-08-09 — ACTIVE — clarified that `name` is the graph's human-readable
+  display label, symmetric with a node name; renderers expose it and fall back to
+  the id only for empty legacy values.

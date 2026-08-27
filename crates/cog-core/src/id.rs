@@ -21,7 +21,10 @@ pub const MAX_COLLISION_PROB: f64 = 0.25;
 // `derive` reads 8 bytes (64 bits) of the digest into `acc`. If `36^MAX_LEN`
 // exceeded 2^64, `acc % modulus` would leave the high base36 chars permanently
 // zero — capped entropy with no error. 36^12 < 2^64 < 36^13, so guard MAX_LEN.
-const _: () = assert!(MAX_LEN <= 12, "36^MAX_LEN must fit in the 64 bits derive() reads");
+const _: () = assert!(
+    MAX_LEN <= 12,
+    "36^MAX_LEN must fit in the 64 bits derive() reads"
+);
 
 /// A content-addressed identifier for a graph or node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,7 +65,13 @@ impl std::fmt::Display for HashId {
 /// collide on matching surface strings.
 pub fn node_id(content: &str, creator: &str, created_ns: i64, nonce: u64, length: usize) -> HashId {
     HashId::derive(
-        &["node", content, creator, &created_ns.to_string(), &nonce.to_string()],
+        &[
+            "node",
+            content,
+            creator,
+            &created_ns.to_string(),
+            &nonce.to_string(),
+        ],
         length,
     )
 }
@@ -77,7 +86,93 @@ pub fn graph_id(
     length: usize,
 ) -> HashId {
     HashId::derive(
-        &["graph", name, description, &created_ns.to_string(), &nonce.to_string()],
+        &[
+            "graph",
+            name,
+            description,
+            &created_ns.to_string(),
+            &nonce.to_string(),
+        ],
+        length,
+    )
+}
+
+fn domain_id(kind: &str, parts: &[&str], nonce: u64, length: usize) -> HashId {
+    let mut canonical = Vec::with_capacity(parts.len() + 2);
+    canonical.push(kind.to_owned());
+    canonical.extend(parts.iter().map(|part| (*part).to_owned()));
+    canonical.push(nonce.to_string());
+    let borrowed: Vec<&str> = canonical.iter().map(String::as_str).collect();
+    HashId::derive(&borrowed, length)
+}
+
+pub fn edge_id(graph: &str, from: &str, to: &str, nonce: u64, length: usize) -> HashId {
+    domain_id("edge", &[graph, from, to], nonce, length)
+}
+
+pub fn log_entry_id(
+    owner_kind: &str,
+    owner_id: &str,
+    seq: i64,
+    nonce: u64,
+    length: usize,
+) -> HashId {
+    domain_id(
+        "log_entry",
+        &[owner_kind, owner_id, &seq.to_string()],
+        nonce,
+        length,
+    )
+}
+
+pub fn agent_address_id(
+    name: &str,
+    provider: &str,
+    session: &str,
+    created_ns: i64,
+    nonce: u64,
+    length: usize,
+) -> HashId {
+    domain_id(
+        "agent_address",
+        &[name, provider, session, &created_ns.to_string()],
+        nonce,
+        length,
+    )
+}
+
+pub fn mail_id(name: &str, creator: &str, created_ns: i64, nonce: u64, length: usize) -> HashId {
+    domain_id(
+        "mail",
+        &[name, creator, &created_ns.to_string()],
+        nonce,
+        length,
+    )
+}
+
+pub fn mail_entry_id(mail: &str, from: &str, event_id: i64, nonce: u64, length: usize) -> HashId {
+    domain_id(
+        "mail_entry",
+        &[mail, from, &event_id.to_string()],
+        nonce,
+        length,
+    )
+}
+
+pub fn chat_id(name: &str, creator: &str, created_ns: i64, nonce: u64, length: usize) -> HashId {
+    domain_id(
+        "chat",
+        &[name, creator, &created_ns.to_string()],
+        nonce,
+        length,
+    )
+}
+
+pub fn chat_entry_id(chat: &str, from: &str, event_id: i64, nonce: u64, length: usize) -> HashId {
+    domain_id(
+        "chat_entry",
+        &[chat, from, &event_id.to_string()],
+        nonce,
         length,
     )
 }
@@ -114,7 +209,10 @@ mod tests {
 
     #[test]
     fn derive_is_deterministic() {
-        assert_eq!(HashId::derive(&["a", "b"], 6), HashId::derive(&["a", "b"], 6));
+        assert_eq!(
+            HashId::derive(&["a", "b"], 6),
+            HashId::derive(&["a", "b"], 6)
+        );
     }
 
     #[test]
@@ -145,6 +243,21 @@ mod tests {
         let n = node_id("x", "y", 1, 0, 8);
         let g = graph_id("x", "y", 1, 0, 8);
         assert_ne!(n, g);
+    }
+
+    #[test]
+    fn agent_mail_ids_are_domain_separated() {
+        let edge = edge_id("g", "a", "b", 0, 8);
+        let log = log_entry_id("graph", "g", 1, 0, 8);
+        let address = agent_address_id("n", "codex", "s", 1, 0, 8);
+        let mail = mail_id("n", "a", 1, 0, 8);
+        let entry = mail_entry_id("m", "a", 1, 0, 8);
+        let ids = [edge, log, address, mail, entry];
+        for (i, left) in ids.iter().enumerate() {
+            for right in ids.iter().skip(i + 1) {
+                assert_ne!(left, right);
+            }
+        }
     }
 
     #[test]

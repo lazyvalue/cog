@@ -3,8 +3,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cog_core::{adaptive_length, graph_id, node_id, HashId};
-use rusqlite::{params, OptionalExtension, Transaction};
+use cog_core::{
+    HashId, adaptive_length, agent_address_id, chat_entry_id, chat_id, edge_id, graph_id,
+    log_entry_id, mail_entry_id, mail_id, node_id,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use crate::{Error, Result};
@@ -67,8 +70,122 @@ fn id_exists(tx: &Transaction<'_>, table: &str, id: &HashId) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Append a log entry, allocating the next `seq` for this owner inside the
-/// transaction. Returns the assigned `seq`.
+fn alloc_domain_id(
+    tx: &Transaction<'_>,
+    table: &str,
+    mut derive: impl FnMut(u64, usize) -> HashId,
+) -> Result<HashId> {
+    let count: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+    let base = adaptive_length(count as u64);
+    for length in base..=cog_core::id::MAX_LEN {
+        for nonce in 0..100u64 {
+            let candidate = derive(nonce, length);
+            if !id_exists(tx, table, &candidate)? {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(Error::IdExhausted)
+}
+
+pub(crate) fn alloc_edge_id(
+    tx: &Transaction<'_>,
+    graph: &str,
+    from: &str,
+    to: &str,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "edges", |nonce, length| {
+        edge_id(graph, from, to, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_log_id(
+    tx: &Transaction<'_>,
+    owner_kind: &str,
+    owner_id: &str,
+    seq: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "log_entries", |nonce, length| {
+        log_entry_id(owner_kind, owner_id, seq, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_address_id(
+    tx: &Transaction<'_>,
+    name: &str,
+    provider: &str,
+    session: &str,
+    at: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "agent_addresses", |nonce, length| {
+        agent_address_id(name, provider, session, at, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_mail_id(
+    tx: &Transaction<'_>,
+    name: &str,
+    creator: &str,
+    at: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "mails", |nonce, length| {
+        mail_id(name, creator, at, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_mail_entry_id(
+    tx: &Transaction<'_>,
+    mail: &str,
+    from: &str,
+    event_id: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "mail_entries", |nonce, length| {
+        mail_entry_id(mail, from, event_id, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_chat_id(
+    tx: &Transaction<'_>,
+    name: &str,
+    creator: &str,
+    at: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "chats", |nonce, length| {
+        chat_id(name, creator, at, nonce, length)
+    })
+}
+
+pub(crate) fn alloc_chat_entry_id(
+    tx: &Transaction<'_>,
+    chat: &str,
+    from: &str,
+    event_id: i64,
+) -> Result<HashId> {
+    alloc_domain_id(tx, "chat_entries", |nonce, length| {
+        chat_entry_id(chat, from, event_id, nonce, length)
+    })
+}
+
+pub(crate) fn communication_event_high_water(tx: &Transaction<'_>) -> Result<i64> {
+    Ok(tx
+        .query_row(
+            "SELECT MAX(event_id) FROM (
+             SELECT event_id FROM mail_entries
+             UNION ALL
+             SELECT event_id FROM chat_entries
+         )",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0))
+}
+
+pub(crate) fn next_communication_event_id(tx: &Transaction<'_>) -> Result<i64> {
+    Ok(communication_event_high_water(tx)?.saturating_add(1))
+}
+
+/// Append a log entry, allocating its object id and next owner-local `seq`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_log(
     tx: &Transaction<'_>,
     owner_kind: &str,
@@ -78,18 +195,129 @@ pub(crate) fn append_log(
     kind: &str,
     topic: Option<&str>,
     data: &Value,
-) -> Result<i64> {
+) -> Result<(HashId, i64)> {
     let seq: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq), -1) + 1 FROM log_entries WHERE owner_kind = ?1 AND owner_id = ?2",
         params![owner_kind, owner_id],
         |r| r.get(0),
     )?;
+    let id = alloc_log_id(tx, owner_kind, owner_id, seq)?;
     tx.execute(
-        "INSERT INTO log_entries(owner_kind, owner_id, seq, at, actor, kind, topic, data)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![owner_kind, owner_id, seq, at, actor, kind, topic, data.to_string()],
+        "INSERT INTO log_entries(owner_kind, owner_id, seq, at, actor, kind, topic, data, id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            owner_kind,
+            owner_id,
+            seq,
+            at,
+            actor,
+            kind,
+            topic,
+            data.to_string(),
+            id.as_str()
+        ],
     )?;
-    Ok(seq)
+    append_owner_event(tx, owner_kind, owner_id, at, actor, kind, data)?;
+    Ok((id, seq))
+}
+
+/// Append one event to the installation-wide mutation journal. Callers keep it
+/// in the mutation transaction, so rollback and publication are atomic.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_installation_event(
+    tx: &Transaction<'_>,
+    at: i64,
+    actor: &str,
+    kind: &str,
+    entity_kind: &str,
+    entity_id: &str,
+    graph_id: Option<&str>,
+    address_id: Option<&str>,
+    topic_addresses: &[String],
+    data: &Value,
+) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO installation_events(
+             at, actor, kind, entity_kind, entity_id, graph_id, address_id,
+             topic_addresses, data
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            at,
+            actor,
+            kind,
+            entity_kind,
+            entity_id,
+            graph_id,
+            address_id,
+            serde_json::to_string(topic_addresses)?,
+            data.to_string(),
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Convert an owner-local log append into an installation event enriched with
+/// Graph, Agent Address, and live Topic Address invalidation metadata.
+fn append_owner_event(
+    tx: &Transaction<'_>,
+    owner_kind: &str,
+    owner_id: &str,
+    at: i64,
+    actor: &str,
+    kind: &str,
+    data: &Value,
+) -> Result<()> {
+    let graph_id = match owner_kind {
+        "graph" => Some(owner_id.to_owned()),
+        "node" => tx
+            .query_row(
+                "SELECT graph_id FROM nodes WHERE id = ?1",
+                params![owner_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    let address_id = if owner_kind == "agent_address" {
+        Some(owner_id.to_owned())
+    } else {
+        ["address", "from", "creator"]
+            .into_iter()
+            .find_map(|key| data.get(key).and_then(Value::as_str).map(str::to_owned))
+    };
+    let topic_target = match owner_kind {
+        "graph" => Some(("graph", owner_id)),
+        "node" => graph_id.as_deref().map(|id| ("graph", id)),
+        "mail" => Some(("bulletin", owner_id)),
+        "chat" => Some(("chat", owner_id)),
+        _ => None,
+    };
+    let topic_addresses = if let Some((target_kind, target_id)) = topic_target {
+        let mut stmt = tx.prepare(
+            "SELECT address FROM topic_bindings
+             WHERE target_kind = ?1 AND target_id = ?2 AND tombstoned_at IS NULL
+             ORDER BY address",
+        )?;
+        stmt.query_map(params![target_kind, target_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    append_installation_event(
+        tx,
+        at,
+        actor,
+        kind,
+        owner_kind,
+        owner_id,
+        graph_id.as_deref(),
+        address_id.as_deref(),
+        &topic_addresses,
+        data,
+    )?;
+    Ok(())
 }
 
 /// Reject if the graph is sealed. Seal/unseal are exempt and do not call this.
@@ -137,7 +365,9 @@ pub(crate) fn ensure_node_in_graph(
     match row {
         None => Err(Error::NotFound("node")),
         Some((g, _)) if g != graph.as_str() => Err(Error::CrossGraph),
-        Some((_, tombstoned)) if tombstoned != 0 => Err(Error::Conflict("edge endpoint is removed")),
+        Some((_, tombstoned)) if tombstoned != 0 => {
+            Err(Error::Conflict("edge endpoint is removed"))
+        }
         Some(_) => Ok(()),
     }
 }

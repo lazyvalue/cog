@@ -1,11 +1,13 @@
 //! Pure graph rendering.
 //!
-//! Formats a graph's nodes, edges, and node statuses as text in one of two
-//! modes: `ascii` (a readable dependency listing) and `mermaid` (a flowchart).
+//! Formats a graph's nodes, edges, and node statuses as text in one of three
+//! modes: `ascii` (a dependency tree), `mermaid` (a flowchart), and `frontiers`
+//! (parallel waves).
 //! Per spec-render, it stores nothing and derives nothing — it is formatting
-//! over base facts. Node labels are the id and status only; `content` is opaque
-//! (spec-graph) and is never read. The caller passes only non-tombstoned nodes
-//! and edges; this module does not filter.
+//! over base facts. Graph and node labels use their human-readable names, with id
+//! fallback for an empty legacy name; `content` is opaque (spec-graph) and is
+//! never read. The caller passes only non-tombstoned nodes and edges; this module
+//! does not filter.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +31,7 @@ impl Mode {
     }
 
     /// Parse a mode from its request string.
-    pub fn from_str(s: &str) -> Option<Mode> {
+    pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "ascii" => Some(Mode::Ascii),
             "mermaid" => Some(Mode::Mermaid),
@@ -60,20 +62,37 @@ pub fn render(graph: &Graph, nodes: &[Node], edges: &[Edge], mode: Mode) -> Stri
     }
 
     let order = topo_order(nodes, &succ);
-    let status_of: BTreeMap<&str, &str> =
-        nodes.iter().map(|n| (n.id.as_str(), n.status.as_str())).collect();
-    let name_of: BTreeMap<&str, &str> =
-        nodes.iter().map(|n| (n.id.as_str(), n.name.as_str())).collect();
+    let status_of: BTreeMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.status.as_str()))
+        .collect();
+    let name_of: BTreeMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.name.as_str()))
+        .collect();
     let omega = graph.omega.as_str();
+    let graph_label = if graph.name.is_empty() {
+        graph.id.as_str()
+    } else {
+        graph.name.as_str()
+    };
 
     // The frontier of a node is its longest dependency chain from a root — the
     // parallel wave it belongs to. Both the ascii tags and the frontiers view use it.
     let frontier = frontiers(&order, &succ, &status_of);
 
     match mode {
-        Mode::Ascii => to_ascii(&order, &succ, &status_of, &name_of, &frontier, omega),
-        Mode::Mermaid => to_mermaid(&order, &succ, &status_of, &name_of, omega),
-        Mode::Frontiers => to_frontiers(&status_of, &name_of, &frontier, omega),
+        Mode::Ascii => to_ascii(
+            &order,
+            &succ,
+            &status_of,
+            &name_of,
+            &frontier,
+            omega,
+            graph_label,
+        ),
+        Mode::Mermaid => to_mermaid(&order, &succ, &status_of, &name_of, omega, graph_label),
+        Mode::Frontiers => to_frontiers(&status_of, &name_of, &frontier, omega, graph_label),
     }
 }
 
@@ -107,10 +126,11 @@ fn to_frontiers<'a>(
     name_of: &BTreeMap<&'a str, &'a str>,
     frontier: &BTreeMap<&'a str, usize>,
     omega: &str,
+    graph_label: &str,
 ) -> String {
     let max = frontier.values().copied().max().unwrap_or(0);
     // status_of is a BTreeMap, so ids are already in a stable (id) order per wave.
-    let mut out = String::from("graph (frontiers)\n");
+    let mut out = format!("graph {graph_label} (frontiers)\n");
     for level in 0..=max {
         let row: Vec<String> = status_of
             .keys()
@@ -140,10 +160,7 @@ fn label_of<'a>(id: &'a str, name_of: &BTreeMap<&'a str, &'a str>) -> &'a str {
 /// Kahn topological order over `succ`, ties broken by id so the result is
 /// deterministic. On a cycle (no zero-indegree node remains) the leftover nodes
 /// are appended in id order so every node is always emitted.
-fn topo_order<'a>(
-    nodes: &'a [Node],
-    succ: &BTreeMap<&'a str, BTreeSet<&'a str>>,
-) -> Vec<&'a str> {
+fn topo_order<'a>(nodes: &'a [Node], succ: &BTreeMap<&'a str, BTreeSet<&'a str>>) -> Vec<&'a str> {
     let mut indegree: BTreeMap<&str, usize> = nodes.iter().map(|n| (n.id.as_str(), 0)).collect();
     for tos in succ.values() {
         for &to in tos {
@@ -152,8 +169,11 @@ fn topo_order<'a>(
     }
 
     // BTreeSet keeps the ready frontier ordered by id for stable tie-breaking.
-    let mut ready: BTreeSet<&str> =
-        indegree.iter().filter(|&(_, &d)| d == 0).map(|(&id, _)| id).collect();
+    let mut ready: BTreeSet<&str> = indegree
+        .iter()
+        .filter(|&(_, &d)| d == 0)
+        .map(|(&id, _)| id)
+        .collect();
     let mut order: Vec<&str> = Vec::with_capacity(nodes.len());
 
     while let Some(&id) = ready.iter().next() {
@@ -196,6 +216,7 @@ fn to_ascii<'a>(
     name_of: &BTreeMap<&'a str, &'a str>,
     frontier: &BTreeMap<&'a str, usize>,
     omega: &str,
+    graph_label: &str,
 ) -> String {
     // Topological position, for acyclic draw-parent choice and depth comparison.
     let topo_index: BTreeMap<&str, usize> =
@@ -209,7 +230,10 @@ fn to_ascii<'a>(
         status_of.keys().map(|&id| (id, Vec::new())).collect();
     for (&p, vs) in succ {
         for &v in vs {
-            preds.get_mut(v).expect("edge endpoint is a known node").push(p);
+            preds
+                .get_mut(v)
+                .expect("edge endpoint is a known node")
+                .push(p);
         }
     }
 
@@ -230,7 +254,10 @@ fn to_ascii<'a>(
             .max_by(|&a, &b| depth[a].cmp(&depth[b]).then(a.cmp(b)));
         draw_parent.insert(c, chosen);
         match chosen {
-            Some(p) => tree_children.get_mut(p).expect("parent is a known node").push(c),
+            Some(p) => tree_children
+                .get_mut(p)
+                .expect("parent is a known node")
+                .push(c),
             None => roots.push(c),
         }
     }
@@ -251,15 +278,43 @@ fn to_ascii<'a>(
     // Roots ordered so the deepest subtree (the one sinking to omega) is drawn last.
     roots.sort_by(|&a, &b| sub_depth[a].cmp(&sub_depth[b]).then(a.cmp(b)));
 
-    let mut out = String::from("graph (dependency tree)\n");
+    let mut out = format!("graph {graph_label} (dependency tree)\n");
     let mut drawn: BTreeSet<&str> = BTreeSet::new();
     for &root in &roots {
-        walk_tree(root, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, frontier, status_of, name_of, omega);
+        walk_tree(
+            root,
+            "",
+            true,
+            true,
+            &mut out,
+            &mut drawn,
+            succ,
+            &draw_parent,
+            &sub_depth,
+            frontier,
+            status_of,
+            name_of,
+            omega,
+        );
     }
     // Safety net: anything a cycle left undrawn is emitted as its own root.
     for &id in status_of.keys() {
         if !drawn.contains(id) {
-            walk_tree(id, "", true, true, &mut out, &mut drawn, succ, &draw_parent, &sub_depth, frontier, status_of, name_of, omega);
+            walk_tree(
+                id,
+                "",
+                true,
+                true,
+                &mut out,
+                &mut drawn,
+                succ,
+                &draw_parent,
+                &sub_depth,
+                frontier,
+                status_of,
+                name_of,
+                omega,
+            );
         }
     }
     out
@@ -284,7 +339,11 @@ fn walk_tree<'a>(
     let status = status_of.get(id).copied().unwrap_or("unknown");
     let fr = frontier.get(id).copied().unwrap_or(0);
     // Each node carries its frontier (parallel wave); omega is also marked.
-    let tag = if id == omega { format!(" (f{fr}, omega)") } else { format!(" (f{fr})") };
+    let tag = if id == omega {
+        format!(" (f{fr}, omega)")
+    } else {
+        format!(" (f{fr})")
+    };
     let label = format!("{} [{status}]{tag}", label_of(id, name_of));
 
     if is_root {
@@ -300,8 +359,10 @@ fn walk_tree<'a>(
 
     // Successors ordered deepest-last, so the branch descending toward omega is the
     // final one drawn.
-    let mut kids: Vec<&str> =
-        succ.get(id).map(|s| s.iter().copied().collect()).unwrap_or_default();
+    let mut kids: Vec<&str> = succ
+        .get(id)
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
     kids.sort_by(|&a, &b| sub_depth[a].cmp(&sub_depth[b]).then(a.cmp(b)));
 
     let child_prefix = if is_root {
@@ -316,7 +377,21 @@ fn walk_tree<'a>(
         // and it is not already drawn; otherwise it is a reference to its full draw.
         let is_tree = draw_parent.get(c).copied().flatten() == Some(id) && !drawn.contains(c);
         if is_tree {
-            walk_tree(c, &child_prefix, last, false, out, drawn, succ, draw_parent, sub_depth, frontier, status_of, name_of, omega);
+            walk_tree(
+                c,
+                &child_prefix,
+                last,
+                false,
+                out,
+                drawn,
+                succ,
+                draw_parent,
+                sub_depth,
+                frontier,
+                status_of,
+                name_of,
+                omega,
+            );
         } else {
             // A reference to c's full draw elsewhere: the arrow gives the direction
             // (↑ already shown above, ↓ shown below) and the frontier locates it.
@@ -325,7 +400,10 @@ fn walk_tree<'a>(
             let frc = frontier.get(c).copied().unwrap_or(0);
             out.push_str(&child_prefix);
             out.push_str(if last { "└─ " } else { "├─ " });
-            out.push_str(&format!("{} [{cstatus}] ({arrow} f{frc})\n", label_of(c, name_of)));
+            out.push_str(&format!(
+                "{} [{cstatus}] ({arrow} f{frc})\n",
+                label_of(c, name_of)
+            ));
         }
     }
 }
@@ -336,25 +414,28 @@ fn to_mermaid<'a>(
     status_of: &BTreeMap<&'a str, &'a str>,
     name_of: &BTreeMap<&'a str, &'a str>,
     omega: &str,
+    graph_label: &str,
 ) -> String {
     let mut out = String::from("graph TD\n");
+    out.push_str(&format!("  subgraph cog_graph[\"{graph_label}\"]\n"));
     for &id in order {
         let status = status_of.get(id).copied().unwrap_or("unknown");
         let label = label_of(id, name_of);
         // Omega gets a distinct hexagon shape so it reads apart from the rest.
         if id == omega {
-            out.push_str(&format!("  {id}{{{{\"{label} · {status}\"}}}}\n"));
+            out.push_str(&format!("    {id}{{{{\"{label} · {status}\"}}}}\n"));
         } else {
-            out.push_str(&format!("  {id}[\"{label} · {status}\"]\n"));
+            out.push_str(&format!("    {id}[\"{label} · {status}\"]\n"));
         }
     }
     for &id in order {
         if let Some(tos) = succ.get(id) {
             for &to in tos {
-                out.push_str(&format!("  {id} --> {to}\n"));
+                out.push_str(&format!("    {id} --> {to}\n"));
             }
         }
     }
+    out.push_str("  end\n");
     out
 }
 
@@ -387,6 +468,7 @@ mod tests {
         };
         let nodes = vec![node("n1", Status::Open), node("om", Status::Open)];
         let edges = vec![Edge {
+            id: HashId::from_stored("e1"),
             from: HashId::from_stored("n1"),
             to: HashId::from_stored("om"),
         }];
@@ -398,6 +480,11 @@ mod tests {
         let (g, nodes, edges) = tiny_graph();
         let out = render(&g, &nodes, &edges, Mode::Mermaid);
         assert!(out.contains("graph TD"));
+        assert!(
+            out.contains("subgraph cog_graph[\"tiny\"]"),
+            "the graph's human-readable name titles the Mermaid container: {out}"
+        );
+        assert!(out.trim_end().ends_with("end"));
         assert!(out.contains("n1"));
         assert!(out.contains("om"));
         assert!(out.contains("n1 --> om"));
@@ -411,11 +498,17 @@ mod tests {
     fn ascii_is_a_tree_and_marks_omega() {
         let (g, nodes, edges) = tiny_graph();
         let out = render(&g, &nodes, &edges, Mode::Ascii);
-        assert!(out.contains("graph (dependency tree)"));
+        assert!(out.starts_with("graph tiny (dependency tree)\n"));
         // Root at the margin, tagged with its frontier (f0).
-        assert!(out.contains("name-n1 [open] (f0)\n"), "root at the margin, labelled by name");
+        assert!(
+            out.contains("name-n1 [open] (f0)\n"),
+            "root at the margin, labelled by name"
+        );
         // Omega is the indented child at frontier 1, marked omega.
-        assert!(out.contains("└─ name-om [open] (f1, omega)"), "omega is the indented child");
+        assert!(
+            out.contains("└─ name-om [open] (f1, omega)"),
+            "omega is the indented child"
+        );
         let n1 = out.find("n1").expect("n1 present");
         let om = out.find("om ").expect("om present");
         assert!(n1 < om, "root n1 renders before its child");
@@ -436,6 +529,7 @@ mod tests {
     fn edge_to_unknown_node_is_skipped() {
         let (g, nodes, _) = tiny_graph();
         let edges = vec![Edge {
+            id: HashId::from_stored("e1"),
             from: HashId::from_stored("n1"),
             to: HashId::from_stored("ghost"),
         }];
@@ -465,6 +559,7 @@ mod tests {
             node("d", Status::Done),
         ];
         let e = |f: &str, t: &str| Edge {
+            id: HashId::from_stored(format!("e-{f}-{t}")),
             from: HashId::from_stored(f),
             to: HashId::from_stored(t),
         };
@@ -472,12 +567,26 @@ mod tests {
         let out = render(&graph, &nodes, &edges, Mode::Ascii);
         // d (omega, frontier 2) is drawn in full under one parent and referenced from
         // the other, so exactly one downward reference appears; the full draw is omega.
-        assert_eq!(out.matches("(↓ f2)").count(), 1, "shared omega referenced once, downward");
-        assert_eq!(out.matches(", omega)").count(), 1, "omega drawn in full once");
-        assert!(out.contains("├─ ") && out.contains("└─ "), "has branch connectors");
+        assert_eq!(
+            out.matches("(↓ f2)").count(),
+            1,
+            "shared omega referenced once, downward"
+        );
+        assert_eq!(
+            out.matches(", omega)").count(),
+            1,
+            "omega drawn in full once"
+        );
+        assert!(
+            out.contains("├─ ") && out.contains("└─ "),
+            "has branch connectors"
+        );
         // The full omega draw is the last line — bottom of the layout.
         let last = out.trim_end().lines().last().unwrap();
-        assert!(last.contains("omega)") && !last.contains('↓'), "omega is the last line");
+        assert!(
+            last.contains("omega)") && !last.contains('↓'),
+            "omega is the last line"
+        );
     }
 
     #[test]
@@ -501,30 +610,44 @@ mod tests {
             node("om", Status::Open),
         ];
         let e = |f: &str, t: &str| Edge {
+            id: HashId::from_stored(format!("e-{f}-{t}")),
             from: HashId::from_stored(f),
             to: HashId::from_stored(t),
         };
-        let edges = vec![e("r", "short"), e("r", "a"), e("a", "b"), e("short", "om"), e("b", "om")];
+        let edges = vec![
+            e("r", "short"),
+            e("r", "a"),
+            e("a", "b"),
+            e("short", "om"),
+            e("b", "om"),
+        ];
         let out = render(&graph, &nodes, &edges, Mode::Ascii);
 
         let lines: Vec<&str> = out.trim_end().lines().collect();
         let last = *lines.last().unwrap();
         // Omega is the final line, drawn in full (not a reference).
-        assert!(last.contains("omega)") && !last.contains('↓'), "omega is the last line: {out}");
+        assert!(
+            last.contains("omega)") && !last.contains('↓'),
+            "omega is the last line: {out}"
+        );
         // And the most-indented: its leading whitespace is the longest.
         let indent = |l: &str| l.len() - l.trim_start().len();
         let max_indent = lines.iter().map(|l| indent(l)).max().unwrap();
         assert_eq!(indent(last), max_indent, "omega is the deepest line: {out}");
         // The shallower path references omega (frontier 3) downward exactly once.
-        assert_eq!(out.matches("(↓ f3)").count(), 1, "short path points down to omega: {out}");
+        assert_eq!(
+            out.matches("(↓ f3)").count(),
+            1,
+            "short path points down to omega: {out}"
+        );
     }
 
     #[test]
     fn empty_name_falls_back_to_id() {
-        // A node with no name yet (the store placeholder) shows its id, not blank.
+        // A graph or node with an empty legacy name shows its id, not a blank.
         let graph = Graph {
             id: HashId::from_stored("g1"),
-            name: "tiny".to_string(),
+            name: String::new(),
             description: String::new(),
             omega: HashId::from_stored("om"),
             sealed: false,
@@ -534,17 +657,25 @@ mod tests {
         n1.name = String::new();
         let nodes = vec![n1, node("om", Status::Open)];
         let ascii = render(&graph, &nodes, &[], Mode::Ascii);
-        assert!(ascii.contains("n1 [open] (f0)\n"), "empty name shows the id in ascii");
+        assert!(ascii.starts_with("graph g1 (dependency tree)\n"));
+        assert!(
+            ascii.contains("n1 [open] (f0)\n"),
+            "empty name shows the id in ascii"
+        );
         let mermaid = render(&graph, &nodes, &[], Mode::Mermaid);
-        assert!(mermaid.contains("n1[\"n1 · open\"]"), "empty name shows the id in mermaid");
+        assert!(mermaid.contains("subgraph cog_graph[\"g1\"]"));
+        assert!(
+            mermaid.contains("n1[\"n1 · open\"]"),
+            "empty name shows the id in mermaid"
+        );
     }
 
     #[test]
     fn mode_from_str_round_trips() {
-        assert_eq!(Mode::from_str("ascii"), Some(Mode::Ascii));
-        assert_eq!(Mode::from_str("mermaid"), Some(Mode::Mermaid));
-        assert_eq!(Mode::from_str("frontiers"), Some(Mode::Frontiers));
-        assert_eq!(Mode::from_str("bogus"), None);
+        assert_eq!(Mode::parse("ascii"), Some(Mode::Ascii));
+        assert_eq!(Mode::parse("mermaid"), Some(Mode::Mermaid));
+        assert_eq!(Mode::parse("frontiers"), Some(Mode::Frontiers));
+        assert_eq!(Mode::parse("bogus"), None);
     }
 
     #[test]
@@ -565,18 +696,28 @@ mod tests {
             node("om", Status::Open),
         ];
         let e = |f: &str, t: &str| Edge {
+            id: HashId::from_stored(format!("e-{f}-{t}")),
             from: HashId::from_stored(f),
             to: HashId::from_stored(t),
         };
         let edges = vec![e("r", "a"), e("r", "b"), e("a", "om"), e("b", "om")];
         let out = render(&graph, &nodes, &edges, Mode::Frontiers);
 
-        assert!(out.starts_with("graph (frontiers)\n"));
-        assert!(out.contains("frontier 0: name-r [done]\n"), "root wave: {out}");
+        assert!(out.starts_with("graph waves (frontiers)\n"));
+        assert!(
+            out.contains("frontier 0: name-r [done]\n"),
+            "root wave: {out}"
+        );
         // a and b are the same wave, listed together in id order.
-        assert!(out.contains("frontier 1: name-a [done], name-b [open]\n"), "shared wave: {out}");
+        assert!(
+            out.contains("frontier 1: name-a [done], name-b [open]\n"),
+            "shared wave: {out}"
+        );
         // omega is its own final wave, marked.
-        assert!(out.contains("frontier 2: name-om [open] (omega)\n"), "omega wave: {out}");
+        assert!(
+            out.contains("frontier 2: name-om [open] (omega)\n"),
+            "omega wave: {out}"
+        );
         // Waves ascend and omega is the last line.
         let last = out.trim_end().lines().last().unwrap();
         assert!(last.starts_with("frontier 2:") && last.contains("(omega)"));

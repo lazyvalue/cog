@@ -7,8 +7,9 @@ An operator-authored channel over the append-only log: a **note** is a log entry
 person attaches to a graph or node, tagged with a **topic**, carrying opaque JSON.
 Notes are read back from their owner, filtered by topic; a separate graph read
 aggregates notes owned by its nodes. This subsumes a deviation view and log
-filtering — the operator picks the topics. Cog never interprets a note. Domain
-terms in **bold** are in [DOMAIN.md](../../DOMAIN.md).
+filtering. Operators choose topics from the installation's configured set when
+one exists; cog otherwise leaves them unrestricted. Cog never interprets a
+note's data. Domain terms in **bold** are in [DOMAIN.md](../../DOMAIN.md).
 
 ## Builds On
 
@@ -51,11 +52,20 @@ Graph notes are historical annotations and are not copied by clone or import.
 **Seal.** Both writes are **rejected when the graph is sealed**. A note is a
 mutation like any other; the seal admits no exception.
 
-**Topic.** A free-form label, opaque to cog. A pure `cog-core` validator gates
-it: non-empty after trimming, at most 64 characters, no newline. It is stored
-verbatim (untrimmed otherwise). Cog never interprets it beyond this validation.
-The validator is the single gate — the CLI pre-check and store write both call
-it.
+**Topic.** A label selected by the operator and stored verbatim. A pure
+`cog-core` validator always requires it to be non-empty after trimming, at most
+64 characters, and free of newlines. When the nearest `.cog.config` contains a
+`notes.valid-topics` setting, `cogd` additionally requires an exact,
+case-sensitive match with one of those values for both graph- and node-owned
+note writes. The configured values must themselves pass the base validator;
+invalid or duplicate values make server startup fail. Cog never interprets the
+meaning of a valid topic.
+
+The `notes` block is optional. Its absence preserves the original unrestricted
+behavior. A present `valid-topics` node with no values intentionally permits no
+note writes. Configuration is loaded once at `cogd` startup; changing the file
+requires a restart. The policy affects new writes only: existing log history,
+owner-local reads, grouped reads, and topic filters are never revalidated.
 
 **Read one owner.** `node_notes(node, topic: Option)` returns that node's notes
 ordered by `seq`, optionally filtered to one topic. It returns the notes of a
@@ -84,10 +94,14 @@ when null (`skip_serializing_if`), so system entries retain their normal shape.
 - Every `append_log` caller passes actor separately from event-specific `data`.
 - Writes are graph- or node-owned, selected by the operation; ownership is fixed
   when appended.
+- `Store` carries an optional configured topic allowlist. Its unconfigured
+  constructors remain unrestricted; `cogd` opens it with the allowlist loaded
+  from `.cog.config` so every HTTP client receives the same enforcement.
 
 ## Interfaces
 
-- **Core**: `validate_topic(&str) -> Result<()>` — the single topic gate.
+- **Core**: `validate_topic(&str) -> Result<()>` validates the base shape;
+  configured store writes also require allowlist membership.
 - **Store**: `append_log(tx, owner_kind, owner_id, at, actor, kind, topic,
   data)`; `add_note(actor, node, topic, data) -> LogEntry` composing
   `graph_of_node` → `ensure_not_sealed` → node-live check → `append_log`;
@@ -95,7 +109,9 @@ when null (`skip_serializing_if`), so system entries retain their normal shape.
   `validate_topic` → `ensure_not_sealed` → `append_log(owner_kind="graph")`;
   owner-local `node_notes` / `graph_notes` return `Vec<LogEntry>`;
   `graph_node_notes(graph, topic) -> Vec<NoteGroup>`, where a `NoteGroup` is
-  `{ node: HashId, name: String, notes: Vec<LogEntry> }`.
+  `{ node: HashId, name: String, notes: Vec<LogEntry> }`;
+  `valid_note_topics() -> Option<Vec<String>>` exposes the effective sorted
+  policy without permitting mutation.
 - **Server**:
   - `POST /v1/node/add-note` — body `{ node, topic, data }` → appended entry.
   - `POST /v1/graph/add-note` — body `{ graph, topic, data }` → appended entry.
@@ -103,12 +119,15 @@ when null (`skip_serializing_if`), so system entries retain their normal shape.
   - `GET /v1/graph/{id}/notes?topic=<t>` → owner-local `[LogEntry]`.
   - `GET /v1/graph/{id}/node-notes?topic=<t>` →
     `[{ node, name, notes: [LogEntry] }]`.
+  - `GET /v1/config/valid-topics` →
+    `{ restricted: bool, valid_topics: [string] }`.
 - **CLI**:
   - `cog node add-note <id> --topic <t> --data <json>`.
   - `cog node read-notes <id> [--topic <t>]`.
   - `cog graph add-note <g> --topic <t> --data <json>`.
   - `cog graph read-notes <g> [--topic <t>]`.
   - `cog graph read-node-notes <g> [--topic <t>]`.
+  - `cog config valid-topics`.
 
 ## Constraints
 
@@ -118,7 +137,7 @@ when null (`skip_serializing_if`), so system entries retain their normal shape.
 - Notes respect the **seal** — no exception.
 - The verbs are `add-note` / `read-notes`, not `note` / `notes`, so the write and
   read are not one keystroke apart.
-- Non-goals: typed/validated topics or data; cloning or importing note history;
+- Non-goals: typed note data; cloning or importing note history;
   notifying on a note (the log/`watch` stream is a separate concern);
   cross-graph note queries.
 
@@ -137,3 +156,8 @@ when null (`skip_serializing_if`), so system entries retain their normal shape.
   command; the former grouped cross-node read moved to `graph read-node-notes`.
   No schema migration was required because `owner_kind='graph'` was already part
   of the log key. Workspace: 165 tests, 0 warnings.
+- 2026-08-12 — ACTIVE — added an optional, server-authoritative topic allowlist
+  from `.cog.config`. It constrains new graph and node note writes without
+  rewriting or revalidating existing history.
+- 2026-08-12 — ACTIVE — exposed the running server's effective policy through a
+  read-only endpoint and CLI command.

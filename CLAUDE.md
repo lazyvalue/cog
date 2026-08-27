@@ -28,7 +28,9 @@ The graph substrate is specified in
 - Client/server ([ADR-0006](docs/decisions/0006-client-server-over-http.md)):
   `cogd` owns `cog-store` behind a loopback HTTP API on port 7666
   ([spec-server](docs/specs/spec-server.md)); `cog` is the client
-  ([spec-cli](docs/specs/spec-cli.md)). Run `cogd`, then `cog <noun> <verb>`.
+  ([spec-cli](docs/specs/spec-cli.md)). Repository agents use the existing
+  operator-owned `cogd` at `http://127.0.0.1:7666`; they do not manage its
+  lifecycle.
 - Client output is JSON on stdout. Input via args, sometimes JSON (files, stdin).
 
 ## Workflow (docs & specs)
@@ -41,9 +43,18 @@ non-trivial product or process change. The user's request authorizes creation of
 the planning graph; do not require a second approval unless the scope itself is
 ambiguous.
 
-1. **Preflight before edits.** Before editing any tracked file, confirm `cogd` is
-   reachable and create or import a Cog graph for the work. Use actor
-   `claude-code` for mutations.
+Routine operations and small, localized changes whose implementation and
+verification are obvious do not require a Cog graph. Do not create a graph
+solely because a request touches tracked files; use one when the work genuinely
+benefits from decomposition and durable orchestration evidence.
+
+1. **Preflight before edits.** Before editing any tracked file, confirm the
+   existing `cogd` at `http://127.0.0.1:7666` is reachable and create or import
+   a Cog graph for the work. Use actor `claude-code` for mutations. An initial
+   connection failure is presumed to be a sandbox or loopback-permission issue:
+   request narrowly scoped authorization and retry before declaring Cog
+   unavailable. **Agents must never start, stop, restart, signal, or otherwise
+   manage `cogd`.**
 2. **Show the plan.** Report the graph id and
    `cog graph render <id> --frontiers` output to the user before implementation.
 3. **Model real execution.** Nodes are independently verifiable units; edges are
@@ -66,10 +77,11 @@ ambiguous.
    status, and final render in the handoff.
 
 Claude's TodoWrite, task lists, prose plans, or any host plan tool may supplement
-Cog but must never replace it. If Cog is unavailable or the graph cannot be
-created, stop before editing tracked files and surface the prerequisite. Do not
-fabricate progress or reconstruct a graph after implementation. The user may
-explicitly opt out for a particular request.
+Cog but must never replace it. If Cog remains unavailable after an authorized
+connection retry, or the graph cannot be created, stop before editing tracked
+files and surface the prerequisite; do not attempt to make Cog available by
+managing `cogd`. Do not fabricate progress or reconstruct a graph after
+implementation. The user may explicitly opt out for a particular request.
 
 - `/spec` — a round-based interview that drives every open decision to a settled
   answer, sharpens `DOMAIN.md` and records ADRs inline, and writes the spec under
@@ -94,8 +106,9 @@ this repository's `.claude/skills/`.
 ## Build & run
 
 - `cargo check` / `cargo test` from the repo root.
-- Start the server: `./target/debug/cogd --db <path>` (binds `127.0.0.1:7666`;
-  SIGTERM checkpoints and exits). Point the client at it with `COG_ADDR` or a
+- The server is operator-owned infrastructure already running at
+  `http://127.0.0.1:7666`. Agents must never launch `cogd` or manage that
+  process. Point the client at the existing server with `COG_ADDR` or a
   `.cog.config`, then: `cog graph create …`, `cog node claim-next <g> --wait 30`,
   `cog graph render <g>`, etc.
 - cog is **self-hosting**: build features by `/plan`-ing a spec into a cog graph
@@ -103,9 +116,12 @@ this repository's `.claude/skills/`.
   / `cog node claim-next`, closing nodes as they land. See the recent worklogs for
   worked examples.
 
-## Feature specs (all ACTIVE)
+## Feature specs
 
 `spec-graph`/`spec-storage` (substrate) · `spec-server`/`spec-cli` (client/server) ·
 `spec-prototypes` (clone) · `spec-render` · `spec-ergonomics` (names, claim-next
 `--wait`, `--field`, import) · `spec-ops` (leases, durable shutdown, watch SSE) ·
-`spec-io` (node output/inputs). ADR-0001…0007 record the load-bearing decisions.
+`spec-io` (node output/inputs) and `spec-agent-mail` (installation-wide agent
+communication and local broker) and `spec-topics` (hierarchical Topic addressing
+and Chats) and `spec-events` (installation-wide mutation recall and SSE) are
+ACTIVE. ADR-0001…0011 record the load-bearing decisions.

@@ -4,9 +4,22 @@
 use cog_core::{
     Edge, Graph, GraphState, GraphStatus, HashId, Islands, LogEntry, Node, NoteGroup, Status,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::{Error, Result, Store};
+
+/// Optional filters for a log read, backing the spec-ops event feed. All three
+/// compose. Defaults (all `None`/empty) read the whole log, oldest first.
+#[derive(Debug, Clone, Default)]
+pub struct LogFilter {
+    /// Return only entries with `seq > since` (forward-only). `None` = from the start.
+    pub since: Option<i64>,
+    /// Return at most this many entries, oldest first. `None` = unbounded.
+    pub limit: Option<i64>,
+    /// Include only entries whose `kind` is in this set (OR). Empty = every kind.
+    pub kinds: Vec<String>,
+}
 
 impl Store {
     /// A graph's base facts, or `None` if it does not exist.
@@ -56,7 +69,7 @@ impl Store {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
-                status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+                status: Status::parse(&status).ok_or(Error::Conflict("unknown stored status"))?,
                 lease_expires_at,
                 output: parse_output(output)?,
             })),
@@ -108,7 +121,7 @@ impl Store {
                 id: HashId::from_stored(id),
                 name,
                 content: serde_json::from_str(&content)?,
-                status: Status::from_str(&status).ok_or(Error::Conflict("unknown stored status"))?,
+                status: Status::parse(&status).ok_or(Error::Conflict("unknown stored status"))?,
                 lease_expires_at,
                 output: parse_output(output)?,
             });
@@ -119,12 +132,13 @@ impl Store {
     /// Active (non-tombstoned) edges of a graph.
     pub fn list_edges(&self, graph: &HashId) -> Result<Vec<Edge>> {
         let mut stmt = self.conn.prepare(
-            "SELECT from_id, to_id FROM edges WHERE graph_id = ?1 AND tombstoned = 0",
+            "SELECT id, from_id, to_id FROM edges WHERE graph_id = ?1 AND tombstoned = 0",
         )?;
         let rows = stmt.query_map(params![graph.as_str()], |r| {
             Ok(Edge {
-                from: HashId::from_stored(r.get::<_, String>(0)?),
-                to: HashId::from_stored(r.get::<_, String>(1)?),
+                id: HashId::from_stored(r.get::<_, String>(0)?),
+                from: HashId::from_stored(r.get::<_, String>(1)?),
+                to: HashId::from_stored(r.get::<_, String>(2)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -170,25 +184,111 @@ impl Store {
         self.read_log("node", node.as_str())
     }
 
+    /// An Agent Address's append-only lifecycle and delivery audit log.
+    pub fn address_log(&self, address: &HashId) -> Result<Vec<LogEntry>> {
+        if self.get_address(address)?.is_none() {
+            return Err(Error::NotFound("agent address"));
+        }
+        self.read_log("agent_address", address.as_str())
+    }
+
     fn read_log(&self, owner_kind: &str, owner_id: &str) -> Result<Vec<LogEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, at, actor, kind, topic, data FROM log_entries
+            "SELECT id, seq, at, actor, kind, topic, data FROM log_entries
              WHERE owner_kind = ?1 AND owner_id = ?2 ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![owner_kind, owner_id], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
+                r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, at, actor, kind, topic, data) = row?;
+            let (id, seq, at, actor, kind, topic, data) = row?;
             out.push(LogEntry {
+                id: HashId::from_stored(id),
+                seq,
+                at,
+                actor,
+                kind,
+                topic,
+                data: serde_json::from_str(&data)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// A graph's log with the event-feed filters applied (spec-ops).
+    pub fn graph_log_filtered(&self, graph: &HashId, filter: &LogFilter) -> Result<Vec<LogEntry>> {
+        self.read_log_filtered("graph", graph.as_str(), filter)
+    }
+
+    /// A node's log with the event-feed filters applied (spec-ops).
+    pub fn node_log_filtered(&self, node: &HashId, filter: &LogFilter) -> Result<Vec<LogEntry>> {
+        self.read_log_filtered("node", node.as_str(), filter)
+    }
+
+    /// Shared filtered log read: forward-only `since`, `kind` allowlist, and
+    /// `limit`, always ordered by `seq` ascending. The `kind` and `limit`
+    /// placeholders are built dynamically; all values are bound parameters.
+    fn read_log_filtered(
+        &self,
+        owner_kind: &str,
+        owner_id: &str,
+        filter: &LogFilter,
+    ) -> Result<Vec<LogEntry>> {
+        let mut sql = String::from(
+            "SELECT id, seq, at, actor, kind, topic, data FROM log_entries
+             WHERE owner_kind = ? AND owner_id = ?",
+        );
+        let mut args: Vec<SqlValue> = vec![
+            SqlValue::Text(owner_kind.to_string()),
+            SqlValue::Text(owner_id.to_string()),
+        ];
+        if let Some(since) = filter.since {
+            sql.push_str(" AND seq > ?");
+            args.push(SqlValue::Integer(since));
+        }
+        if !filter.kinds.is_empty() {
+            sql.push_str(" AND kind IN (");
+            for (i, k) in filter.kinds.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                args.push(SqlValue::Text(k.clone()));
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY seq");
+        if let Some(limit) = filter.limit {
+            sql.push_str(" LIMIT ?");
+            args.push(SqlValue::Integer(limit.max(0)));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, seq, at, actor, kind, topic, data) = row?;
+            out.push(LogEntry {
+                id: HashId::from_stored(id),
                 seq,
                 at,
                 actor,
@@ -223,25 +323,27 @@ impl Store {
     ) -> Result<Vec<LogEntry>> {
         let topic = topic.filter(|t| !t.is_empty());
         let mut stmt = self.conn.prepare(
-            "SELECT seq, at, actor, kind, topic, data FROM log_entries
+            "SELECT id, seq, at, actor, kind, topic, data FROM log_entries
              WHERE owner_kind = ?1 AND owner_id = ?2 AND kind = 'note'
              AND (?3 IS NULL OR topic = ?3)
              ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![owner_kind, owner_id, topic], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
+                r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, at, actor, kind, topic, data) = row?;
+            let (id, seq, at, actor, kind, topic, data) = row?;
             out.push(LogEntry {
+                id: HashId::from_stored(id),
                 seq,
                 at,
                 actor,
@@ -261,7 +363,7 @@ impl Store {
     pub fn graph_node_notes(&self, graph: &HashId, topic: Option<&str>) -> Result<Vec<NoteGroup>> {
         let topic = topic.filter(|t| !t.is_empty());
         let mut stmt = self.conn.prepare(
-            "SELECT n.id, n.name, le.seq, le.at, le.actor, le.kind, le.topic, le.data
+            "SELECT n.id, n.name, le.id, le.seq, le.at, le.actor, le.kind, le.topic, le.data
              FROM log_entries le
              JOIN nodes n ON n.id = le.owner_id
              WHERE le.owner_kind = 'node' AND le.kind = 'note'
@@ -273,20 +375,22 @@ impl Store {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
         // The query orders all of a node's notes consecutively, so a new node id
         // starts a fresh group.
         let mut out: Vec<NoteGroup> = Vec::new();
         for row in rows {
-            let (id, name, seq, at, actor, kind, topic, data) = row?;
+            let (id, name, entry_id, seq, at, actor, kind, topic, data) = row?;
             let entry = LogEntry {
+                id: HashId::from_stored(entry_id),
                 seq,
                 at,
                 actor,
@@ -308,10 +412,7 @@ impl Store {
 
     /// The ready set of a graph — the parallelizable frontier.
     pub fn ready_set(&self, graph: &HashId) -> Result<Vec<HashId>> {
-        self.node_id_list(
-            "SELECT node_id FROM ready_nodes WHERE graph_id = ?1",
-            graph,
-        )
+        self.node_id_list("SELECT node_id FROM ready_nodes WHERE graph_id = ?1", graph)
     }
 
     /// Whether a specific node is ready.

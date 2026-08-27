@@ -27,6 +27,7 @@ pub struct Node {
 /// A directional dependency: `from` must close before `to` is reachable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
+    pub id: HashId,
     pub from: HashId,
     pub to: HashId,
 }
@@ -49,6 +50,7 @@ pub struct Graph {
 /// omitted from the JSON when absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
+    pub id: HashId,
     pub seq: i64,
     pub at: i64,
     pub actor: String,
@@ -56,6 +58,31 @@ pub struct LogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
     pub data: Value,
+}
+
+/// One immutable entry in the installation-wide mutation journal. `event_id`
+/// is the durable resume cursor; the remaining metadata tells clients which
+/// materialized views to invalidate before reading their canonical state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallationEvent {
+    pub event_id: i64,
+    pub at: i64,
+    pub actor: String,
+    pub kind: String,
+    pub entity_kind: String,
+    pub entity_id: String,
+    pub graph_id: Option<HashId>,
+    pub address_id: Option<HashId>,
+    pub topic_addresses: Vec<String>,
+    pub data: Value,
+}
+
+/// A bounded installation event recall plus the high-water cursor observed by
+/// the same read. `limit=0` is the cheap cursor-discovery operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallationEventPage {
+    pub cursor: i64,
+    pub events: Vec<InstallationEvent>,
 }
 
 /// A node's notes, grouped for the `graph_node_notes` read. Carries the node's id

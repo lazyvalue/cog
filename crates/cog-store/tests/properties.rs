@@ -187,9 +187,7 @@ proptest! {
 
 /// Random (possibly cyclic) candidate edges over a fixed node set.
 fn edge_soup() -> impl Strategy<Value = (usize, Vec<(usize, usize)>)> {
-    (2usize..=8).prop_flat_map(|n| {
-        (Just(n), prop::collection::vec((0..n, 0..n), 0..(3 * n)))
-    })
+    (2usize..=8).prop_flat_map(|n| (Just(n), prop::collection::vec((0..n, 0..n), 0..(3 * n))))
 }
 
 proptest! {

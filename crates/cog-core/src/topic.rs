@@ -16,6 +16,8 @@ pub enum TopicError {
     TooLong,
     /// Contains a newline.
     Newline,
+    /// Is not a member of the configured topic allowlist.
+    NotAllowed(String),
 }
 
 impl std::fmt::Display for TopicError {
@@ -26,6 +28,9 @@ impl std::fmt::Display for TopicError {
                 write!(f, "topic must be at most {MAX_TOPIC_LEN} characters")
             }
             TopicError::Newline => f.write_str("topic must not contain a newline"),
+            TopicError::NotAllowed(topic) => {
+                write!(f, "topic {topic:?} is not in the configured valid topics")
+            }
         }
     }
 }

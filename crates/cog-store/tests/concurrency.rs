@@ -22,7 +22,9 @@ fn exactly_one_of_many_claims_wins_and_none_hit_sqlite_busy() {
     let node_id = {
         let mut s = Store::open(&path).unwrap();
         let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-        s.add_node(ACTOR, &g.id, "n", &json!({"n": "contended"})).unwrap().id
+        s.add_node(ACTOR, &g.id, "n", &json!({"n": "contended"}))
+            .unwrap()
+            .id
     };
 
     // All threads open their own Store on the same file and race to claim, released
@@ -82,7 +84,10 @@ fn concurrent_add_node_all_succeed_with_distinct_ids() {
     let mut ids = HashSet::new();
     for h in handles {
         match h.join().unwrap() {
-            Ok(node) => assert!(ids.insert(node.id), "concurrent add_node must yield distinct ids"),
+            Ok(node) => assert!(
+                ids.insert(node.id),
+                "concurrent add_node must yield distinct ids"
+            ),
             Err(Error::Sqlite(e)) => panic!("leaked SQLITE_BUSY during concurrent add_node: {e}"),
             Err(other) => panic!("concurrent add_node must not fail: {other:?}"),
         }

@@ -1,7 +1,7 @@
 # spec-cli — cog client
 
 **Status:** ACTIVE
-**Last updated:** 2026-08-06
+**Last updated:** 2026-08-25
 
 `cog`, the command-line client. It turns `cog <noun> <verb>` invocations into HTTP
 calls to `cogd` and prints the JSON response. It holds no domain logic of its own.
@@ -34,8 +34,10 @@ arguments, reads `GET`. The response is printed verbatim as JSON.
 > the OS user (`$USER`). Sent on every mutation as the `X-Cog-Actor` header.
 
 **Config file.** The nearest `.cog.config`, found by walking up from the current
-directory (like `.git`). KDL, with a single `client` block; today only `actor`
-and `url`. Every value follows flag > env > config > default.
+directory (like `.git`). KDL. The `client` block supplies `actor` and `url` with
+flag > env > config > default precedence. The optional `notes` block is shared
+with `cogd` and supplies its authoritative valid-topic set; the client tolerates
+and preserves that server-owned setting but does not enforce it locally.
 
 **JSON input.** Where a command takes JSON (node/omega content), the argument
 accepts inline JSON, `@path` to read a file, or `-` to read stdin.
@@ -43,7 +45,9 @@ accepts inline JSON, `@path` to read a file, or `-` to read stdin.
 **Output & errors.** Success → the server's JSON object/array on stdout, exit 0.
 Any non-2xx → the server's `{"error":{"code","message"}}` printed on stderr, exit
 1. Argument/usage errors exit 2 (clap). No server reachable → a clear
-`no cog server at <url>` error on stderr, exit 1; `cog` never autostarts one.
+`no cog server reachable at <url>` error on stderr that includes the underlying
+transport cause and a hint about loopback/network permission for sandboxed
+agents, exit 1; `cog` never autostarts one.
 
 ## Data Model
 
@@ -53,6 +57,9 @@ Any non-2xx → the server's `{"error":{"code","message"}}` printed on stderr, e
 client {
     actor "scott"
     url "http://127.0.0.1:7666"
+}
+notes {
+    valid-topics "decision" "progress" "deviation" "blocker" "authorization" "finding" "verification" "review" "deployment"
 }
 ```
 
@@ -89,9 +96,11 @@ maps to the `spec-server` route noted.
 | `cog graph islands <id>` | `GET /graph/{id}/islands` |
 | `cog graph nodes <id> [--include-tombstoned]` | `GET /graph/{id}/nodes` |
 | `cog graph edges <id>` | `GET /graph/{id}/edges` |
-| `cog graph log <id>` | `GET /graph/{id}/log` |
+| `cog graph log <id> [--since <seq>] [--limit <n>] [--kind <k>…] [--follow]` | `GET /graph/{id}/log[?since&limit&kind&follow]` |
 | `cog node get <id>` | `GET /node/{id}` |
-| `cog node log <id>` | `GET /node/{id}/log` |
+| `cog node log <id> [--since <seq>] [--limit <n>] [--kind <k>…] [--follow]` | `GET /node/{id}/log[?since&limit&kind&follow]` |
+| `cog config valid-topics` | `GET /config/valid-topics` |
+| `cog events [--since] [--limit] [--kind…] [--entity-kind…] [--topic] [--address] [--follow]` | `GET /events[?filters&follow]` |
 
 Proposed (see [spec-prototypes](spec-prototypes.md)): `cog graph prototype|unprototype <id>`,
 `cog graph clone <source> <target>`, and `cog graph list --prototypes`.
@@ -101,8 +110,8 @@ Proposed (see [spec-prototypes](spec-prototypes.md)): `cog graph prototype|unpro
 - Thin: parse arguments, resolve config, make one request, render the response.
   No domain logic, no local state, no caching.
 - One request per invocation.
-- Non-goals (later / other specs): interactive shell; watching/streaming; auth;
-  config keys beyond `actor` and `url`.
+- Non-goals (later / other specs): interactive shell; auth; client-side
+  enforcement of the server's note-topic policy.
 
 ## Revision History
 
@@ -110,3 +119,7 @@ Proposed (see [spec-prototypes](spec-prototypes.md)): `cog graph prototype|unpro
   `spec-server`.
 - 2026-08-06 — ACTIVE — implemented as the `cog-cli` crate (`cog`, reqwest + kdl).
   Verified end to end against a live `cogd`.
+- 2026-08-12 — ACTIVE — added `cog config valid-topics`, a server-backed read of
+  the effective note-topic policy.
+- 2026-08-25 — ACTIVE — added `cog events` JSON recall and JSON-lines SSE follow
+  for the installation event feed (see spec-events).

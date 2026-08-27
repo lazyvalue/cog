@@ -5,14 +5,15 @@
 
 use std::collections::HashMap;
 
-use cog_core::{Graph, HashId, LogEntry, Node, Status, StatusType};
-use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use cog_core::{Graph, HashId, LogEntry, Node, Status, StatusType, TopicAddress, TopicTargetKind};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 
 use crate::alloc::{
-    alloc_graph_id, alloc_node_id, append_log, ensure_node_in_graph, ensure_not_sealed,
-    graph_of_node, now_ns,
+    alloc_edge_id, alloc_graph_id, alloc_node_id, append_log, ensure_node_in_graph,
+    ensure_not_sealed, graph_of_node, now_ns,
 };
+use crate::topics::insert_topic_binding;
 use crate::{Error, Result, Store};
 
 /// Default claim lease: a claimed node not heartbeat within this window is
@@ -28,6 +29,17 @@ impl Store {
         name: &str,
         description: &str,
         omega_content: Option<&Value>,
+    ) -> Result<Graph> {
+        self.create_graph_with_topics(actor, name, description, omega_content, &[])
+    }
+
+    pub fn create_graph_with_topics(
+        &mut self,
+        actor: &str,
+        name: &str,
+        description: &str,
+        omega_content: Option<&Value>,
+        topics: &[TopicAddress],
     ) -> Result<Graph> {
         let at = now_ns();
         let omega_str = match omega_content {
@@ -47,7 +59,16 @@ impl Store {
              VALUES (?1, ?2, 'omega', ?3, 'open', 0, ?4)",
             params![oid.as_str(), gid.as_str(), omega_str, at],
         )?;
-        append_log(&tx, "graph", gid.as_str(), at, actor, "graph_created", None, &json!({}))?;
+        append_log(
+            &tx,
+            "graph",
+            gid.as_str(),
+            at,
+            actor,
+            "graph_created",
+            None,
+            &json!({}),
+        )?;
         append_log(
             &tx,
             "graph",
@@ -58,6 +79,9 @@ impl Store {
             None,
             &json!({"node": oid.as_str(), "omega": true}),
         )?;
+        for address in topics {
+            insert_topic_binding(&tx, actor, address, TopicTargetKind::Graph, &gid, at)?;
+        }
         tx.commit()?;
         Ok(Graph {
             id: gid,
@@ -86,7 +110,16 @@ impl Store {
              WHERE id = ?1",
             params![graph.as_str(), name, description],
         )?;
-        append_log(&tx, "graph", graph.as_str(), at, actor, "graph_edited", None, &json!({}))?;
+        append_log(
+            &tx,
+            "graph",
+            graph.as_str(),
+            at,
+            actor,
+            "graph_edited",
+            None,
+            &json!({}),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -111,7 +144,16 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("graph"));
         }
-        append_log(&tx, "graph", graph.as_str(), at, actor, kind, None, &json!({}))?;
+        append_log(
+            &tx,
+            "graph",
+            graph.as_str(),
+            at,
+            actor,
+            kind,
+            None,
+            &json!({}),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -143,7 +185,16 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("graph"));
         }
-        append_log(&tx, "graph", graph.as_str(), at, actor, kind, None, &json!({}))?;
+        append_log(
+            &tx,
+            "graph",
+            graph.as_str(),
+            at,
+            actor,
+            kind,
+            None,
+            &json!({}),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -243,9 +294,10 @@ impl Store {
             if let (Some(&new_from), Some(&new_to)) =
                 (id_map.get(from_id.as_str()), id_map.get(to_id.as_str()))
             {
+                let edge_id = alloc_edge_id(&tx, target.as_str(), new_from, new_to)?;
                 tx.execute(
-                    "INSERT INTO edges(graph_id, from_id, to_id, tombstoned) VALUES (?1, ?2, ?3, 0)",
-                    params![target.as_str(), new_from, new_to],
+                    "INSERT INTO edges(graph_id, from_id, to_id, tombstoned, id) VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![target.as_str(), new_from, new_to, edge_id.as_str()],
                 )?;
             }
         }
@@ -325,7 +377,16 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound("node"));
         }
-        append_log(&tx, "node", node.as_str(), at, actor, "content_edited", None, &json!({}))?;
+        append_log(
+            &tx,
+            "node",
+            node.as_str(),
+            at,
+            actor,
+            "content_edited",
+            None,
+            &json!({}),
+        )?;
         append_log(
             &tx,
             "graph",
@@ -496,7 +557,16 @@ impl Store {
             return Err(Error::Conflict("status precondition not met"));
         }
         let to = Status::Claimed.as_str();
-        append_log(&tx, "node", &node, at, actor, "status_changed", None, &json!({"to": to}))?;
+        append_log(
+            &tx,
+            "node",
+            &node,
+            at,
+            actor,
+            "status_changed",
+            None,
+            &json!({"to": to}),
+        )?;
         append_log(
             &tx,
             "graph",
@@ -538,6 +608,20 @@ impl Store {
         omega_content: Option<&Value>,
         nodes: &[(String, Value)],
         edges: &[(String, String)],
+    ) -> Result<(Graph, Vec<(String, HashId)>)> {
+        self.import_graph_with_topics(actor, name, description, omega_content, nodes, edges, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_graph_with_topics(
+        &mut self,
+        actor: &str,
+        name: &str,
+        description: &str,
+        omega_content: Option<&Value>,
+        nodes: &[(String, Value)],
+        edges: &[(String, String)],
+        topics: &[TopicAddress],
     ) -> Result<(Graph, Vec<(String, HashId)>)> {
         let at = now_ns();
         let omega_str = match omega_content {
@@ -600,6 +684,9 @@ impl Store {
             None,
             &json!({"nodes": nodes.len(), "edges": edges.len()}),
         )?;
+        for address in topics {
+            insert_topic_binding(&tx, actor, address, TopicTargetKind::Graph, &gid, at)?;
+        }
         tx.commit()?;
         Ok((
             Graph {
@@ -652,7 +739,7 @@ impl Store {
         topic: &str,
         data: &Value,
     ) -> Result<LogEntry> {
-        cog_core::validate_topic(topic).map_err(Error::InvalidTopic)?;
+        self.validate_note_topic(topic)?;
         let at = now_ns();
         let tx = self.write_tx()?;
         let gid = graph_of_node(&tx, node)?;
@@ -661,9 +748,19 @@ impl Store {
         // or absent is rejected. `node_status` filters `tombstoned = 0`, so `None`
         // covers both cases.
         node_status(&tx, node)?.ok_or(Error::NotFound("node"))?;
-        let seq = append_log(&tx, "node", node.as_str(), at, actor, "note", Some(topic), data)?;
+        let (id, seq) = append_log(
+            &tx,
+            "node",
+            node.as_str(),
+            at,
+            actor,
+            "note",
+            Some(topic),
+            data,
+        )?;
         tx.commit()?;
         Ok(LogEntry {
+            id,
             seq,
             at,
             actor: actor.to_string(),
@@ -683,11 +780,11 @@ impl Store {
         topic: &str,
         data: &Value,
     ) -> Result<LogEntry> {
-        cog_core::validate_topic(topic).map_err(Error::InvalidTopic)?;
+        self.validate_note_topic(topic)?;
         let at = now_ns();
         let tx = self.write_tx()?;
         ensure_not_sealed(&tx, graph.as_str())?;
-        let seq = append_log(
+        let (id, seq) = append_log(
             &tx,
             "graph",
             graph.as_str(),
@@ -699,6 +796,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(LogEntry {
+            id,
             seq,
             at,
             actor: actor.to_string(),
@@ -724,7 +822,16 @@ impl Store {
         if n == 0 {
             return Err(Error::Conflict("node is not claimed"));
         }
-        append_log(&tx, "node", node.as_str(), at, actor, "heartbeat", None, &json!({}))?;
+        append_log(
+            &tx,
+            "node",
+            node.as_str(),
+            at,
+            actor,
+            "heartbeat",
+            None,
+            &json!({}),
+        )?;
         append_log(
             &tx,
             "graph",
@@ -798,7 +905,16 @@ impl Store {
             return Err(Error::Conflict("status precondition not met"));
         }
         let node_data = json!({"to": new_status.as_str()});
-        append_log(&tx, "node", node.as_str(), at, actor, "status_changed", None, &node_data)?;
+        append_log(
+            &tx,
+            "node",
+            node.as_str(),
+            at,
+            actor,
+            "status_changed",
+            None,
+            &node_data,
+        )?;
         append_log(
             &tx,
             "graph",
@@ -853,10 +969,11 @@ fn insert_edge(
         return Err(Error::Cycle);
     }
 
+    let id = alloc_edge_id(tx, graph.as_str(), from.as_str(), to.as_str())?;
     tx.execute(
-        "INSERT INTO edges(graph_id, from_id, to_id, tombstoned) VALUES (?1, ?2, ?3, 0)
+        "INSERT INTO edges(graph_id, from_id, to_id, tombstoned, id) VALUES (?1, ?2, ?3, 0, ?4)
          ON CONFLICT(graph_id, from_id, to_id) DO UPDATE SET tombstoned = 0",
-        params![graph.as_str(), from.as_str(), to.as_str()],
+        params![graph.as_str(), from.as_str(), to.as_str(), id.as_str()],
     )?;
     Ok(())
 }
@@ -901,10 +1018,7 @@ fn reclaim_expired_in(
     Ok(expired.len())
 }
 
-fn node_status(
-    tx: &rusqlite::Transaction<'_>,
-    node: &HashId,
-) -> Result<Option<Status>> {
+fn node_status(tx: &rusqlite::Transaction<'_>, node: &HashId) -> Result<Option<Status>> {
     let name: Option<String> = tx
         .query_row(
             "SELECT status FROM nodes WHERE id = ?1 AND tombstoned = 0",
@@ -912,7 +1026,7 @@ fn node_status(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(name.and_then(|s| Status::from_str(&s)))
+    Ok(name.and_then(|s| Status::parse(&s)))
 }
 
 #[cfg(test)]
@@ -944,7 +1058,11 @@ mod tests {
         assert_eq!(n, 1, "the one expired claim is reclaimed");
 
         let node = s.get_node(&a.id).unwrap().unwrap();
-        assert_eq!(node.status, Status::Open, "reclaim returns the node to open");
+        assert_eq!(
+            node.status,
+            Status::Open,
+            "reclaim returns the node to open"
+        );
         assert_eq!(node.lease_expires_at, None, "reclaim clears the lease");
 
         // A live claim (fresh lease) is left alone.
@@ -984,6 +1102,9 @@ mod tests {
         // The next caller reclaims the dead claim and is handed the same node.
         let second = s.claim_next("t", &g.id).unwrap().unwrap();
         assert_eq!(second.id, a.id, "expired node re-enters the ready set");
-        assert!(second.lease_expires_at.is_some(), "the re-dispatch carries a fresh lease");
+        assert!(
+            second.lease_expires_at.is_some(),
+            "the re-dispatch carries a fresh lease"
+        );
     }
 }

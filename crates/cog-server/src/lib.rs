@@ -11,24 +11,31 @@
 //! guard never spans an `.await`. `cogd` serves on a multi-thread runtime, so a
 //! request that waits on the store lock parks its worker thread only briefly.
 
+pub mod broker;
+pub mod config;
+pub mod provider;
+
 use std::sync::{Arc, Mutex};
 
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
-    Json, Router,
 };
-use cog_core::{HashId, Status};
-use cog_store::{Error, Store};
-use serde::de::DeserializeOwned;
+use cog_core::{
+    HashId, InstallationEvent, LogEntry, ObjectReference, Provider, Status, TopicAddress,
+    TopicPath, TopicTargetKind,
+};
+use cog_store::{Error, InstallationEventFilter, LogFilter, Store};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 /// The shared store handle every handler locks.
 pub type SharedStore = Arc<Mutex<Store>>;
@@ -40,6 +47,7 @@ pub type SharedStore = Arc<Mutex<Store>>;
 struct AppState {
     store: SharedStore,
     ready: Arc<tokio::sync::Notify>,
+    mail_ready: Arc<tokio::sync::Notify>,
 }
 
 type ApiResult = Result<Response, ApiError>;
@@ -47,9 +55,19 @@ type ApiResult = Result<Response, ApiError>;
 /// Build the router over a shared store. Kept separate from serving so tests can
 /// drive it without opening a database on disk.
 pub fn build_app(store: SharedStore) -> Router {
+    build_app_with_mail_ready(store, Arc::new(tokio::sync::Notify::new()))
+}
+
+/// Build the router with the broker's wake signal, so accepted Mail and address
+/// mutations prompt delivery without waiting for the periodic lease tick.
+pub fn build_app_with_mail_ready(
+    store: SharedStore,
+    mail_ready: Arc<tokio::sync::Notify>,
+) -> Router {
     let state = AppState {
         store,
         ready: Arc::new(tokio::sync::Notify::new()),
+        mail_ready,
     };
     Router::new()
         // Mutations.
@@ -76,6 +94,18 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/admin/checkpoint", post(admin_checkpoint))
         .route("/v1/edge/add", post(edge_add))
         .route("/v1/edge/remove", post(edge_remove))
+        .route("/v1/address/register", post(address_register))
+        .route("/v1/address/retire", post(address_retire))
+        .route("/v1/address/retry-delivery", post(address_retry_delivery))
+        .route("/v1/address/skip-delivery", post(address_skip_delivery))
+        .route("/v1/mail/create", post(mail_create))
+        .route("/v1/mail/add-entry", post(mail_add_entry))
+        .route("/v1/topic/bind", post(topic_bind))
+        .route("/v1/topic/remove", post(topic_remove))
+        .route("/v1/chat/create", post(chat_create))
+        .route("/v1/chat/join", post(chat_join))
+        .route("/v1/chat/leave", post(chat_leave))
+        .route("/v1/chat/send", post(chat_send))
         // Reads.
         .route("/v1/graphs", get(graphs))
         .route("/v1/graph/:id", get(graph_get))
@@ -93,6 +123,24 @@ pub fn build_app(store: SharedStore) -> Router {
         .route("/v1/node/:id/log", get(node_log))
         .route("/v1/node/:id/notes", get(node_notes))
         .route("/v1/graph/:id/events", get(graph_events))
+        .route("/v1/config/valid-topics", get(config_valid_topics))
+        .route("/v1/addresses", get(addresses))
+        .route("/v1/address/:id", get(address_get))
+        .route(
+            "/v1/address/:id/delivery-status",
+            get(address_delivery_status),
+        )
+        .route("/v1/mails", get(mails))
+        .route("/v1/mail/bulletins", get(mail_bulletins))
+        .route("/v1/mail/inbox/:address", get(mail_inbox))
+        .route("/v1/mail/:id", get(mail_get))
+        .route("/v1/topic/resolve", get(topic_resolve))
+        .route("/v1/topics", get(topics))
+        .route("/v1/chat/:locator", get(chat_get))
+        .route("/v1/chat/:locator/members", get(chat_members))
+        .route("/v1/chat/:locator/history", get(chat_history))
+        .route("/v1/object/:kind/:id", get(object_get))
+        .route("/v1/events", get(installation_events))
         .route("/v1/health", get(health))
         // A panicking handler becomes a 500 instead of dropping the connection.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
@@ -100,10 +148,7 @@ pub fn build_app(store: SharedStore) -> Router {
 }
 
 /// Serve the API on `listener` until the process is killed.
-pub async fn serve(
-    listener: tokio::net::TcpListener,
-    state: SharedStore,
-) -> std::io::Result<()> {
+pub async fn serve(listener: tokio::net::TcpListener, state: SharedStore) -> std::io::Result<()> {
     axum::serve(listener, build_app(state)).await
 }
 
@@ -138,11 +183,18 @@ impl IntoResponse for ApiError {
             ApiError::Store(e) => {
                 let status = match e {
                     Error::NotFound(_) => StatusCode::NOT_FOUND,
-                    Error::Conflict(_) | Error::Sealed | Error::ClaimedRemoval => {
-                        StatusCode::CONFLICT
+                    Error::Conflict(_)
+                    | Error::Sealed
+                    | Error::ClaimedRemoval
+                    | Error::RetiredAddress
+                    | Error::DeliveryBlocked(_) => StatusCode::CONFLICT,
+                    Error::Cycle | Error::CrossGraph | Error::UnsupportedObjectKind(_) => {
+                        StatusCode::UNPROCESSABLE_ENTITY
                     }
-                    Error::Cycle | Error::CrossGraph => StatusCode::UNPROCESSABLE_ENTITY,
-                    Error::InvalidTopic(_) => StatusCode::BAD_REQUEST,
+                    Error::InvalidTopic(_)
+                    | Error::InvalidTopicAddress(_)
+                    | Error::InvalidInput(_)
+                    | Error::EntryTooLarge { .. } => StatusCode::BAD_REQUEST,
                     Error::IdExhausted | Error::Sqlite(_) | Error::Json(_) => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
@@ -167,6 +219,12 @@ fn store_code(e: &Error) -> &'static str {
         Error::ClaimedRemoval => "claimed_removal",
         Error::CrossGraph => "cross_graph",
         Error::InvalidTopic(_) => "invalid_topic",
+        Error::InvalidTopicAddress(_) => "invalid_topic_address",
+        Error::RetiredAddress => "retired_address",
+        Error::UnsupportedObjectKind(_) => "unsupported_object_kind",
+        Error::EntryTooLarge { .. } => "entry_too_large",
+        Error::DeliveryBlocked(_) => "delivery_blocked",
+        Error::InvalidInput(_) => "invalid_input",
         Error::IdExhausted => "id_exhausted",
     }
 }
@@ -194,7 +252,45 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
 /// request cannot brick every later one. The panicking request itself is turned
 /// into a 500 by the catch-panic layer.
 fn lock(state: &AppState) -> std::sync::MutexGuard<'_, Store> {
-    state.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn resolve_target_locator(
+    store: &Store,
+    kind: TopicTargetKind,
+    locator: &str,
+) -> Result<HashId, Error> {
+    match kind {
+        TopicTargetKind::Graph => store.resolve_graph_locator(locator),
+        TopicTargetKind::Bulletin => store.resolve_mail_locator(locator),
+        TopicTargetKind::Chat => store.resolve_chat_locator(locator),
+    }
+}
+
+/// Resolve Topic Address locators at the protocol boundary so durable object
+/// references always retain stable object IDs.
+fn resolve_reference_locators(
+    store: &Store,
+    references: &[ObjectReference],
+) -> Result<Vec<ObjectReference>, Error> {
+    references
+        .iter()
+        .map(|reference| {
+            let id = match reference.kind.as_str() {
+                "graph" => store.resolve_graph_locator(reference.id.as_str())?,
+                "mail" => store.resolve_mail_locator(reference.id.as_str())?,
+                "chat" => store.resolve_chat_locator(reference.id.as_str())?,
+                _ => reference.id.clone(),
+            };
+            Ok(ObjectReference {
+                kind: reference.kind.clone(),
+                id,
+            })
+        })
+        .collect()
 }
 
 /// The bare `{"ok":true}` body the non-creating mutations return.
@@ -238,11 +334,13 @@ struct GraphCreate {
     description: String,
     #[serde(default)]
     omega_content: Option<Value>,
+    #[serde(default)]
+    topics: Vec<TopicAddress>,
 }
 
 #[derive(Deserialize)]
 struct GraphEdit {
-    id: HashId,
+    id: String,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -251,25 +349,25 @@ struct GraphEdit {
 
 #[derive(Deserialize)]
 struct GraphRef {
-    id: HashId,
+    id: String,
 }
 
 #[derive(Deserialize)]
 struct GraphClone {
-    source: HashId,
-    target: HashId,
+    source: String,
+    target: String,
 }
 
 #[derive(Deserialize)]
 struct NodeAdd {
-    graph: HashId,
+    graph: String,
     name: String,
     content: Value,
 }
 
 #[derive(Deserialize)]
 struct GraphRefBody {
-    graph: HashId,
+    graph: String,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +378,8 @@ struct GraphImport {
     omega_content: Option<Value>,
     nodes: Vec<ImportNode>,
     edges: Vec<ImportEdge>,
+    #[serde(default)]
+    topics: Vec<TopicAddress>,
 }
 
 #[derive(Deserialize)]
@@ -322,16 +422,140 @@ struct NodeAddNote {
 
 #[derive(Deserialize)]
 struct GraphAddNote {
-    graph: HashId,
+    graph: String,
     topic: String,
     data: Value,
 }
 
 #[derive(Deserialize)]
 struct EdgeRef {
-    graph: HashId,
+    graph: String,
     from: HashId,
     to: HashId,
+}
+
+#[derive(Deserialize)]
+struct AddressRegister {
+    name: String,
+    provider: Provider,
+    session: String,
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct AddressRetire {
+    id: HashId,
+    #[serde(default = "default_retire_reason")]
+    reason: String,
+}
+
+fn default_retire_reason() -> String {
+    "operator requested".to_owned()
+}
+
+#[derive(Deserialize)]
+struct AddressRef {
+    id: HashId,
+}
+
+#[derive(Deserialize)]
+struct AddressSkip {
+    id: HashId,
+    event_id: i64,
+}
+
+#[derive(Deserialize)]
+struct MailCreate {
+    name: String,
+    from: HashId,
+    #[serde(default)]
+    to: Vec<HashId>,
+    content: Value,
+    #[serde(default)]
+    references: Vec<ObjectReference>,
+    #[serde(default)]
+    topics: Vec<TopicAddress>,
+}
+
+#[derive(Deserialize)]
+struct MailAddEntry {
+    mail: String,
+    from: HashId,
+    content: Value,
+    #[serde(default)]
+    references: Vec<ObjectReference>,
+}
+
+#[derive(Deserialize)]
+struct TopicBind {
+    address: TopicAddress,
+    kind: TopicTargetKind,
+    object: String,
+}
+
+#[derive(Deserialize)]
+struct TopicRemove {
+    address: TopicAddress,
+}
+
+#[derive(Deserialize)]
+struct ChatCreate {
+    name: String,
+    from: HashId,
+    addresses: Vec<TopicAddress>,
+}
+
+#[derive(Deserialize)]
+struct ChatMembershipMutation {
+    chat: String,
+    address: HashId,
+}
+
+#[derive(Deserialize)]
+struct ChatSend {
+    chat: String,
+    from: HashId,
+    content: Value,
+    #[serde(default)]
+    references: Vec<ObjectReference>,
+}
+
+#[derive(Deserialize, Default)]
+struct MailFeedQuery {
+    #[serde(default)]
+    since: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct TopicResolveQuery {
+    address: TopicAddress,
+}
+
+#[derive(Deserialize)]
+struct TopicsQuery {
+    /// Empty or omitted means the root/list-all query. Non-empty values retain
+    /// the normal validated TopicPath contract.
+    #[serde(default, deserialize_with = "deserialize_list_prefix")]
+    prefix: Option<TopicPath>,
+    #[serde(default)]
+    kind: Option<TopicTargetKind>,
+    #[serde(default)]
+    after: Option<TopicAddress>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn deserialize_list_prefix<'de, D>(deserializer: D) -> Result<Option<TopicPath>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize, Default)]
@@ -377,11 +601,12 @@ struct RenderQuery {
 async fn graph_create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphCreate = parse(&body)?;
-    let graph = lock(&state).create_graph(
+    let graph = lock(&state).create_graph_with_topics(
         &actor,
         &req.name,
         &req.description,
         req.omega_content.as_ref(),
+        &req.topics,
     )?;
     state.ready.notify_waiters();
     Ok(Json(graph).into_response())
@@ -390,42 +615,63 @@ async fn graph_create(State(state): State<AppState>, headers: HeaderMap, body: B
 async fn graph_edit(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphEdit = parse(&body)?;
-    lock(&state).edit_graph(&actor, &req.id, req.name.as_deref(), req.description.as_deref())?;
+    let mut store = lock(&state);
+    let id = store.resolve_graph_locator(&req.id)?;
+    store.edit_graph(&actor, &id, req.name.as_deref(), req.description.as_deref())?;
     Ok(ok_notify(&state))
 }
 
 async fn graph_seal(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
-    lock(&state).seal(&actor, &req.id)?;
+    let mut store = lock(&state);
+    let id = store.resolve_graph_locator(&req.id)?;
+    store.seal(&actor, &id)?;
     Ok(ok_notify(&state))
 }
 
 async fn graph_unseal(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
-    lock(&state).unseal(&actor, &req.id)?;
+    let mut store = lock(&state);
+    let id = store.resolve_graph_locator(&req.id)?;
+    store.unseal(&actor, &id)?;
     Ok(ok_notify(&state))
 }
 
-async fn graph_prototype(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_prototype(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
-    lock(&state).mark_prototype(&actor, &req.id)?;
+    let mut store = lock(&state);
+    let id = store.resolve_graph_locator(&req.id)?;
+    store.mark_prototype(&actor, &id)?;
     Ok(ok_notify(&state))
 }
 
-async fn graph_unprototype(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_unprototype(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRef = parse(&body)?;
-    lock(&state).unmark_prototype(&actor, &req.id)?;
+    let mut store = lock(&state);
+    let id = store.resolve_graph_locator(&req.id)?;
+    store.unmark_prototype(&actor, &id)?;
     Ok(ok_notify(&state))
 }
 
 async fn graph_clone(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphClone = parse(&body)?;
-    let mapping = lock(&state).clone(&actor, &req.source, &req.target)?;
+    let mut store = lock(&state);
+    let source = store.resolve_graph_locator(&req.source)?;
+    let target = store.resolve_graph_locator(&req.target)?;
+    let mapping = store.clone(&actor, &source, &target)?;
     state.ready.notify_waiters();
     let map: serde_json::Map<String, Value> = mapping
         .into_iter()
@@ -434,17 +680,26 @@ async fn graph_clone(State(state): State<AppState>, headers: HeaderMap, body: By
     Ok(Json(Value::Object(map)).into_response())
 }
 
-async fn graph_add_note(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_add_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphAddNote = parse(&body)?;
-    let entry = lock(&state).add_graph_note(&actor, &req.graph, &req.topic, &req.data)?;
+    let mut store = lock(&state);
+    let graph = store.resolve_graph_locator(&req.graph)?;
+    let entry = store.add_graph_note(&actor, &graph, &req.topic, &req.data)?;
+    state.ready.notify_waiters();
     Ok(Json(entry).into_response())
 }
 
 async fn node_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeAdd = parse(&body)?;
-    let node = lock(&state).add_node(&actor, &req.graph, &req.name, &req.content)?;
+    let mut store = lock(&state);
+    let graph = store.resolve_graph_locator(&req.graph)?;
+    let node = store.add_node(&actor, &graph, &req.name, &req.content)?;
     state.ready.notify_waiters();
     Ok(Json(node).into_response())
 }
@@ -461,7 +716,8 @@ async fn node_claim_next(
     // Attempt the claim once. A claim changes the ready set, so wake other
     // waiters. The store guard is dropped before we ever `.await` — and before
     // `claim_next_response` re-locks to read the node's inputs.
-    let claimed = lock(&state).claim_next(&actor, &req.graph)?;
+    let graph = lock(&state).resolve_graph_locator(&req.graph)?;
+    let claimed = lock(&state).claim_next(&actor, &graph)?;
     if let Some(node) = claimed {
         state.ready.notify_waiters();
         return claim_next_response(&state, node, q.with_inputs);
@@ -469,7 +725,7 @@ async fn node_claim_next(
 
     // Without a positive `wait` the endpoint keeps its non-blocking contract.
     let wait = q.wait.unwrap_or(0.0);
-    if !(wait > 0.0) {
+    if wait.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
@@ -480,7 +736,7 @@ async fn node_claim_next(
         // Subscribe before the claim attempt so a mutation between attempt and
         // await is not lost; the 250ms backstop covers the registration gap.
         let notified = state.ready.notified();
-        let claimed = lock(&state).claim_next(&actor, &req.graph)?;
+        let claimed = lock(&state).claim_next(&actor, &graph)?;
         if let Some(node) = claimed {
             state.ready.notify_waiters();
             return claim_next_response(&state, node, q.with_inputs);
@@ -498,19 +754,16 @@ async fn node_claim_next(
 async fn graph_import(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphImport = parse(&body)?;
-    let nodes: Vec<(String, Value)> = req
-        .nodes
-        .into_iter()
-        .map(|n| (n.name, n.content))
-        .collect();
+    let nodes: Vec<(String, Value)> = req.nodes.into_iter().map(|n| (n.name, n.content)).collect();
     let edges: Vec<(String, String)> = req.edges.into_iter().map(|e| (e.from, e.to)).collect();
-    let (graph, ids) = lock(&state).import_graph(
+    let (graph, ids) = lock(&state).import_graph_with_topics(
         &actor,
         &req.name,
         &req.description,
         req.omega_content.as_ref(),
         &nodes,
         &edges,
+        &req.topics,
     )?;
     state.ready.notify_waiters();
     let ids: serde_json::Map<String, Value> = ids
@@ -562,39 +815,211 @@ async fn node_close(State(state): State<AppState>, headers: HeaderMap, body: Byt
     Ok(ok_notify(&state))
 }
 
-async fn node_add_note(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn node_add_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeAddNote = parse(&body)?;
     let entry = lock(&state).add_note(&actor, &req.node, &req.topic, &req.data)?;
+    state.ready.notify_waiters();
     Ok(Json(entry).into_response())
 }
 
 async fn edge_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: EdgeRef = parse(&body)?;
-    lock(&state).add_edge(&actor, &req.graph, &req.from, &req.to)?;
+    let mut store = lock(&state);
+    let graph = store.resolve_graph_locator(&req.graph)?;
+    store.add_edge(&actor, &graph, &req.from, &req.to)?;
     Ok(ok_notify(&state))
 }
 
 async fn edge_remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let actor = actor(&headers)?;
     let req: EdgeRef = parse(&body)?;
-    lock(&state).tombstone_edge(&actor, &req.graph, &req.from, &req.to)?;
+    let mut store = lock(&state);
+    let graph = store.resolve_graph_locator(&req.graph)?;
+    store.tombstone_edge(&actor, &graph, &req.from, &req.to)?;
     Ok(ok_notify(&state))
 }
 
-async fn node_heartbeat(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn address_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: AddressRegister = parse(&body)?;
+    let address = lock(&state).register_address(&actor, &b.name, b.provider, &b.session, &b.cwd)?;
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(address).into_response())
+}
+
+async fn address_retire(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: AddressRetire = parse(&body)?;
+    lock(&state).retire_address(&actor, &b.id, &b.reason)?;
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(ok())
+}
+
+async fn address_retry_delivery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: AddressRef = parse(&body)?;
+    lock(&state).retry_delivery(&actor, &b.id)?;
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(ok())
+}
+
+async fn address_skip_delivery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: AddressSkip = parse(&body)?;
+    lock(&state).skip_delivery(&actor, &b.id, b.event_id)?;
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(ok())
+}
+
+async fn mail_create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: MailCreate = parse(&body)?;
+    let mut store = lock(&state);
+    let references = resolve_reference_locators(&store, &b.references)?;
+    let mail = store.create_mail_with_topics(
+        &actor,
+        &b.name,
+        &b.from,
+        &b.to,
+        &b.content,
+        &references,
+        &b.topics,
+    )?;
+    drop(store);
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(mail).into_response())
+}
+
+async fn mail_add_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: MailAddEntry = parse(&body)?;
+    let mut store = lock(&state);
+    let mail = store.resolve_mail_locator(&b.mail)?;
+    let references = resolve_reference_locators(&store, &b.references)?;
+    let entry = store.add_mail_entry(&actor, &mail, &b.from, &b.content, &references)?;
+    drop(store);
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(entry).into_response())
+}
+
+async fn topic_bind(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: TopicBind = parse(&body)?;
+    let mut store = lock(&state);
+    let object = resolve_target_locator(&store, b.kind, &b.object)?;
+    let binding = store.bind_topic(&actor, &b.address, b.kind, &object)?;
+    state.ready.notify_waiters();
+    Ok(Json(binding).into_response())
+}
+
+async fn topic_remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: TopicRemove = parse(&body)?;
+    let binding = lock(&state).remove_topic(&actor, &b.address)?;
+    state.ready.notify_waiters();
+    Ok(Json(binding).into_response())
+}
+
+async fn chat_create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: ChatCreate = parse(&body)?;
+    let chat = lock(&state).create_chat(&actor, &b.name, &b.from, &b.addresses)?;
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(chat).into_response())
+}
+
+async fn chat_join(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: ChatMembershipMutation = parse(&body)?;
+    let mut store = lock(&state);
+    let chat = store.resolve_chat_locator(&b.chat)?;
+    let membership = store.join_chat(&actor, &chat, &b.address)?;
+    drop(store);
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(membership).into_response())
+}
+
+async fn chat_leave(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: ChatMembershipMutation = parse(&body)?;
+    let mut store = lock(&state);
+    let chat = store.resolve_chat_locator(&b.chat)?;
+    let membership = store.leave_chat(&actor, &chat, &b.address)?;
+    drop(store);
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(membership).into_response())
+}
+
+async fn chat_send(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let actor = actor(&headers)?;
+    let b: ChatSend = parse(&body)?;
+    let mut store = lock(&state);
+    let chat = store.resolve_chat_locator(&b.chat)?;
+    let references = resolve_reference_locators(&store, &b.references)?;
+    let entry = store.send_chat(&actor, &chat, &b.from, &b.content, &references)?;
+    drop(store);
+    state.mail_ready.notify_waiters();
+    state.ready.notify_waiters();
+    Ok(Json(entry).into_response())
+}
+
+async fn node_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: NodeRef = parse(&body)?;
     lock(&state).heartbeat(&actor, &req.node)?;
     Ok(ok_notify(&state))
 }
 
-async fn graph_reclaim_stale(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn graph_reclaim_stale(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
     let actor = actor(&headers)?;
     let req: GraphRefBody = parse(&body)?;
     // A reclaim flips expired claims back to open, so it can grow the ready set.
-    let reclaimed = lock(&state).reclaim_expired(&actor, &req.graph)?;
+    let mut store = lock(&state);
+    let graph = store.resolve_graph_locator(&req.graph)?;
+    let reclaimed = store.reclaim_expired(&actor, &graph)?;
     state.ready.notify_waiters();
     Ok(Json(json!({"reclaimed": reclaimed})).into_response())
 }
@@ -604,6 +1029,106 @@ async fn graph_reclaim_stale(State(state): State<AppState>, headers: HeaderMap, 
 async fn admin_checkpoint(State(state): State<AppState>) -> ApiResult {
     lock(&state).checkpoint()?;
     Ok(ok())
+}
+
+async fn addresses(State(state): State<AppState>) -> ApiResult {
+    Ok(Json(lock(&state).list_addresses()?).into_response())
+}
+
+async fn address_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let id = HashId::from_stored(id);
+    let address = lock(&state)
+        .get_address(&id)?
+        .ok_or(Error::NotFound("agent address"))?;
+    Ok(Json(address).into_response())
+}
+
+async fn address_delivery_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let status = lock(&state).address_delivery_status(&HashId::from_stored(id))?;
+    Ok(Json(status).into_response())
+}
+
+async fn mails(State(state): State<AppState>) -> ApiResult {
+    Ok(Json(lock(&state).list_mails()?).into_response())
+}
+
+async fn mail_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let store = lock(&state);
+    let id = store.resolve_mail_locator(&id)?;
+    let mail = store.get_mail(&id)?.ok_or(Error::NotFound("mail"))?;
+    Ok(Json(mail).into_response())
+}
+
+async fn topic_resolve(
+    State(state): State<AppState>,
+    Query(q): Query<TopicResolveQuery>,
+) -> ApiResult {
+    Ok(Json(lock(&state).resolve_topic(&q.address)?).into_response())
+}
+
+async fn topics(State(state): State<AppState>, Query(q): Query<TopicsQuery>) -> ApiResult {
+    let bindings =
+        lock(&state).list_topic_bindings(q.prefix.as_ref(), q.kind, q.after.as_ref(), q.limit)?;
+    Ok(Json(bindings).into_response())
+}
+
+async fn chat_get(State(state): State<AppState>, Path(locator): Path<String>) -> ApiResult {
+    let store = lock(&state);
+    let id = store.resolve_chat_locator(&locator)?;
+    let chat = store.get_chat(&id)?.ok_or(Error::NotFound("Chat"))?;
+    Ok(Json(chat).into_response())
+}
+
+async fn chat_members(State(state): State<AppState>, Path(locator): Path<String>) -> ApiResult {
+    let store = lock(&state);
+    let id = store.resolve_chat_locator(&locator)?;
+    Ok(Json(store.chat_members(&id)?).into_response())
+}
+
+async fn chat_history(
+    State(state): State<AppState>,
+    Path(locator): Path<String>,
+    Query(q): Query<MailFeedQuery>,
+) -> ApiResult {
+    let store = lock(&state);
+    let id = store.resolve_chat_locator(&locator)?;
+    Ok(Json(store.chat_entries(&id, q.since, q.limit)?).into_response())
+}
+
+async fn mail_inbox(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Query(q): Query<MailFeedQuery>,
+) -> ApiResult {
+    let feed = lock(&state).mail_inbox(&HashId::from_stored(address), q.since, q.limit)?;
+    Ok(Json(feed).into_response())
+}
+
+async fn mail_bulletins(
+    State(state): State<AppState>,
+    Query(q): Query<MailFeedQuery>,
+) -> ApiResult {
+    Ok(Json(lock(&state).mail_bulletins(q.since, q.limit)?).into_response())
+}
+
+async fn object_get(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> ApiResult {
+    let store = lock(&state);
+    let reference = ObjectReference {
+        kind,
+        id: HashId::from_stored(id),
+    };
+    let reference = resolve_reference_locators(&store, std::slice::from_ref(&reference))?
+        .into_iter()
+        .next()
+        .expect("one reference");
+    let object = store.resolve_object(&reference)?;
+    Ok(Json(object).into_response())
 }
 
 // --- Reads ----------------------------------------------------------------
@@ -617,26 +1142,30 @@ async fn graphs(State(state): State<AppState>, Query(q): Query<GraphsQuery>) -> 
 }
 
 async fn graph_get(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let graph = lock(&state)
-        .get_graph(&HashId::from_stored(id))?
-        .ok_or(Error::NotFound("graph"))?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let graph = store.get_graph(&id)?.ok_or(Error::NotFound("graph"))?;
     Ok(Json(graph).into_response())
 }
 
 async fn graph_status(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let state_ = lock(&state)
-        .graph_state(&HashId::from_stored(id))?
-        .ok_or(Error::NotFound("graph"))?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let state_ = store.graph_state(&id)?.ok_or(Error::NotFound("graph"))?;
     Ok(Json(state_).into_response())
 }
 
 async fn graph_ready(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let ready = lock(&state).ready_set(&HashId::from_stored(id))?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let ready = store.ready_set(&id)?;
     Ok(Json(ready).into_response())
 }
 
 async fn graph_islands(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let islands = lock(&state).islands(&HashId::from_stored(id))?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let islands = store.islands(&id)?;
     Ok(Json(islands).into_response())
 }
 
@@ -645,18 +1174,31 @@ async fn graph_nodes(
     Path(id): Path<String>,
     Query(q): Query<NodesQuery>,
 ) -> ApiResult {
-    let nodes = lock(&state).list_nodes(&HashId::from_stored(id), q.include_tombstoned)?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let nodes = store.list_nodes(&id, q.include_tombstoned)?;
     Ok(Json(nodes).into_response())
 }
 
 async fn graph_edges(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let edges = lock(&state).list_edges(&HashId::from_stored(id))?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let edges = store.list_edges(&id)?;
     Ok(Json(edges).into_response())
 }
 
-async fn graph_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let log = lock(&state).graph_log(&HashId::from_stored(id))?;
-    Ok(Json(log).into_response())
+/// A graph's log, or the spec-ops event feed over it. `?since=&limit=&kind=`
+/// (repeatable) filter; `?follow=true` upgrades to an SSE stream that replays the
+/// filtered backlog then tails new entries. See [`log_response`].
+async fn graph_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult {
+    let (filter, follow) = parse_log_query(pairs, &headers)?;
+    let id = lock(&state).resolve_graph_locator(&id)?;
+    Ok(log_response(state, LogOwner::Graph(id), filter, follow))
 }
 
 /// Notes owned directly by a graph (spec-notes). Optional `?topic=<t>` filter;
@@ -667,7 +1209,9 @@ async fn graph_notes(
     Query(q): Query<NotesQuery>,
 ) -> ApiResult {
     let topic = q.topic.as_deref().filter(|t| !t.is_empty());
-    let notes = lock(&state).graph_notes(&HashId::from_stored(id), topic)?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let notes = store.graph_notes(&id, topic)?;
     Ok(Json(notes).into_response())
 }
 
@@ -679,7 +1223,9 @@ async fn graph_node_notes(
     Query(q): Query<NotesQuery>,
 ) -> ApiResult {
     let topic = q.topic.as_deref().filter(|t| !t.is_empty());
-    let groups = lock(&state).graph_node_notes(&HashId::from_stored(id), topic)?;
+    let store = lock(&state);
+    let id = store.resolve_graph_locator(&id)?;
+    let groups = store.graph_node_notes(&id, topic)?;
     Ok(Json(groups).into_response())
 }
 
@@ -689,11 +1235,11 @@ async fn graph_render(
     Query(q): Query<RenderQuery>,
 ) -> ApiResult {
     let mode_str = q.mode.as_deref().unwrap_or("ascii").to_string();
-    let mode = cog_core::render::Mode::from_str(&mode_str)
+    let mode = cog_core::render::Mode::parse(&mode_str)
         .ok_or_else(|| ApiError::BadRequest("unknown render mode".to_string()))?;
-    let id = HashId::from_stored(id);
     let text = {
         let store = lock(&state);
+        let id = store.resolve_graph_locator(&id)?;
         let graph = store.get_graph(&id)?.ok_or(Error::NotFound("graph"))?;
         let nodes = store.list_nodes(&id, false)?;
         let edges = store.list_edges(&id)?;
@@ -716,9 +1262,263 @@ async fn node_inputs(State(state): State<AppState>, Path(id): Path<String>) -> A
     Ok(Json(inputs).into_response())
 }
 
-async fn node_log(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let log = lock(&state).node_log(&HashId::from_stored(id))?;
-    Ok(Json(log).into_response())
+/// A node's log, or the spec-ops event feed over it. Same params as [`graph_log`].
+async fn node_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult {
+    let (filter, follow) = parse_log_query(pairs, &headers)?;
+    Ok(log_response(
+        state,
+        LogOwner::Node(HashId::from_stored(id)),
+        filter,
+        follow,
+    ))
+}
+
+/// Which log an event-feed read targets. Dispatches to the matching store read.
+enum LogOwner {
+    Graph(HashId),
+    Node(HashId),
+}
+
+impl LogOwner {
+    /// Read the filtered log, locking the store and dropping the guard before
+    /// returning — the caller never holds it across an `.await`.
+    fn read(&self, state: &AppState, filter: &LogFilter) -> Result<Vec<LogEntry>, Error> {
+        let store = lock(state);
+        match self {
+            LogOwner::Graph(id) => store.graph_log_filtered(id, filter),
+            LogOwner::Node(id) => store.node_log_filtered(id, filter),
+        }
+    }
+}
+
+/// Parse the event-feed query params. `kind` is repeatable (OR); an empty `kind`
+/// value is ignored. `follow` is truthy for `true`, `1`, or a bare `?follow`. A
+/// `Last-Event-ID` header seeds `since` when no `since` param is given (spec-ops).
+fn parse_log_query(
+    pairs: Vec<(String, String)>,
+    headers: &HeaderMap,
+) -> Result<(LogFilter, bool), ApiError> {
+    let mut filter = LogFilter::default();
+    let mut follow = false;
+    for (k, v) in pairs {
+        match k.as_str() {
+            "since" => {
+                filter.since = Some(
+                    v.parse::<i64>()
+                        .map_err(|_| ApiError::BadRequest("since must be an integer".into()))?,
+                )
+            }
+            "limit" => {
+                filter.limit = Some(
+                    v.parse::<i64>()
+                        .map_err(|_| ApiError::BadRequest("limit must be an integer".into()))?,
+                )
+            }
+            "kind" => {
+                if !v.is_empty() {
+                    filter.kinds.push(v);
+                }
+            }
+            "follow" => follow = v.is_empty() || v == "true" || v == "1",
+            _ => {}
+        }
+    }
+    if filter.since.is_none()
+        && let Some(seq) = headers
+            .get("last-event-id")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok())
+    {
+        filter.since = Some(seq);
+    }
+    Ok((filter, follow))
+}
+
+/// One SSE event for a log entry: `id:` is the entry `seq` (so a reconnecting
+/// client can resume via `Last-Event-ID`), the JSON data is the entry itself.
+fn log_event(entry: &LogEntry) -> Event {
+    Event::default()
+        .id(entry.seq.to_string())
+        .json_data(entry)
+        .expect("log entry serializes")
+}
+
+/// Serve a filtered log read (`follow=false`) as a JSON array, or (`follow=true`)
+/// as an SSE stream that first replays the filtered backlog — each event tagged
+/// with its `seq` — then, on every mutation, emits entries appended after the
+/// last one sent. `limit` bounds only the initial backlog, never the live tail.
+/// A missing owner streams an empty backlog rather than erroring, matching watch.
+fn log_response(state: AppState, owner: LogOwner, filter: LogFilter, follow: bool) -> Response {
+    if !follow {
+        return match owner.read(&state, &filter) {
+            Ok(log) => Json(log).into_response(),
+            Err(e) => ApiError::from(e).into_response(),
+        };
+    }
+    let kinds = filter.kinds.clone();
+    let stream = async_stream::stream! {
+        // Initial backlog: honor since/limit/kind. Then tail with no limit,
+        // advancing `since` past the last-sent seq so nothing repeats or is lost.
+        let mut last = filter.since;
+        if let Ok(entries) = owner.read(&state, &filter) {
+            for e in entries {
+                last = Some(e.seq);
+                yield Ok::<Event, std::convert::Infallible>(log_event(&e));
+            }
+        }
+        loop {
+            state.ready.notified().await;
+            let tail = LogFilter { since: last, limit: None, kinds: kinds.clone() };
+            if let Ok(entries) = owner.read(&state, &tail) {
+                for e in entries {
+                    last = Some(e.seq);
+                    yield Ok(log_event(&e));
+                }
+            }
+        }
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// The installation-wide durable mutation journal. A plain read returns a
+/// page with its high-water cursor; `follow=true` replays then tails as SSE.
+async fn installation_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> ApiResult {
+    let (filter, follow) = parse_installation_event_query(pairs, &headers)?;
+    if !follow {
+        return Ok(Json(lock(&state).installation_events(&filter)?).into_response());
+    }
+    Ok(installation_event_response(state, filter))
+}
+
+fn parse_installation_event_query(
+    pairs: Vec<(String, String)>,
+    headers: &HeaderMap,
+) -> Result<(InstallationEventFilter, bool), ApiError> {
+    let mut filter = InstallationEventFilter::default();
+    let mut follow = false;
+    for (key, value) in pairs {
+        match key.as_str() {
+            "since" => {
+                filter.since = Some(
+                    value
+                        .parse()
+                        .map_err(|_| ApiError::BadRequest("since must be an integer".to_owned()))?,
+                )
+            }
+            "limit" => {
+                filter.limit = Some(
+                    value
+                        .parse()
+                        .map_err(|_| ApiError::BadRequest("limit must be an integer".to_owned()))?,
+                )
+            }
+            "kind" if !value.is_empty() => filter.kinds.push(value),
+            "entity_kind" if !value.is_empty() => filter.entity_kinds.push(value),
+            "topic" => {
+                let value = value.strip_prefix('%').unwrap_or(&value);
+                filter.topic = Some(if value.contains("::") {
+                    value
+                        .parse::<TopicAddress>()
+                        .map_err(|error| ApiError::BadRequest(error.to_string()))?
+                        .as_str()
+                        .to_owned()
+                } else {
+                    value
+                        .parse::<TopicPath>()
+                        .map_err(|error| ApiError::BadRequest(error.to_string()))?
+                        .as_str()
+                        .to_owned()
+                });
+            }
+            "address" if !value.is_empty() => {
+                filter.address = Some(HashId::from_stored(value));
+            }
+            "follow" => follow = value.is_empty() || value == "true" || value == "1",
+            _ => {}
+        }
+    }
+    if filter.since.is_none()
+        && let Some(event_id) = headers
+            .get("last-event-id")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+    {
+        filter.since = Some(event_id);
+    }
+    Ok((filter, follow))
+}
+
+fn installation_event(event: &InstallationEvent) -> Event {
+    Event::default()
+        .event("mutation")
+        .id(event.event_id.to_string())
+        .json_data(event)
+        .expect("installation event serializes")
+}
+
+fn read_installation_events(
+    state: &AppState,
+    filter: &InstallationEventFilter,
+) -> Result<cog_core::InstallationEventPage, Error> {
+    let store = lock(state);
+    store.installation_events(filter)
+}
+
+fn installation_event_response(state: AppState, filter: InstallationEventFilter) -> Response {
+    let stream = async_stream::stream! {
+        let mut cursor = filter.since.unwrap_or(0);
+        let mut initial = filter.clone();
+        if let Ok(page) = read_installation_events(&state, &initial) {
+            if page.events.is_empty() {
+                cursor = page.cursor;
+            }
+            for event in page.events {
+                cursor = event.event_id;
+                yield Ok::<Event, std::convert::Infallible>(installation_event(&event));
+            }
+        }
+        // Register the wake before each read to close the query/await race. The
+        // periodic backstop also observes broker-owned mutations that bypass an
+        // HTTP handler and therefore have no direct wake signal.
+        loop {
+            let notified = state.ready.notified();
+            initial.since = Some(cursor);
+            initial.limit = Some(1_000);
+            let page = read_installation_events(&state, &initial);
+            let mut emitted = false;
+            if let Ok(page) = page {
+                if page.events.is_empty() {
+                    cursor = page.cursor;
+                }
+                for event in page.events {
+                    emitted = true;
+                    cursor = event.event_id;
+                    yield Ok(installation_event(&event));
+                }
+            }
+            if emitted {
+                continue;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        }
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// A node's notes (spec-notes). Optional `?topic=<t>` filter; an absent or empty
@@ -737,8 +1537,12 @@ async fn node_notes(
 /// state on connect, then re-emits on every mutation (via the shared `Notify`).
 /// Each event's JSON data is `{"status": <graph_state or null>, "ready": [ids]}`;
 /// a missing graph yields `{"status": null, "ready": []}` rather than an error.
-async fn graph_events(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let id = HashId::from_stored(id);
+async fn graph_events(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let id = if id.contains("::") {
+        lock(&state).resolve_graph_locator(&id)?
+    } else {
+        HashId::from_stored(id)
+    };
     let stream = async_stream::stream! {
         // The store guard is taken only inside `snapshot` and dropped before the
         // yield, so it never spans the `.await` on the next notification.
@@ -748,9 +1552,9 @@ async fn graph_events(State(state): State<AppState>, Path(id): Path<String>) -> 
             yield Ok(snapshot(&state, &id));
         }
     };
-    Sse::new(stream)
+    Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response())
 }
 
 /// Read a graph's current `{status, ready}` snapshot as one SSE event. Locks the
@@ -768,9 +1572,21 @@ fn snapshot(state: &AppState, id: &HashId) -> Event {
         _ => json!({"status": null, "ready": []}),
     };
     // `data` is always a plain JSON value, so serialization cannot fail.
-    Event::default().json_data(data).expect("snapshot serializes")
+    Event::default()
+        .json_data(data)
+        .expect("snapshot serializes")
 }
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+}
+
+/// The note-topic policy loaded by the running server. This intentionally reads
+/// the store's startup state instead of re-reading `.cog.config`.
+async fn config_valid_topics(State(state): State<AppState>) -> Json<Value> {
+    let valid_topics = lock(&state).valid_note_topics();
+    Json(json!({
+        "restricted": valid_topics.is_some(),
+        "valid_topics": valid_topics.unwrap_or_default(),
+    }))
 }

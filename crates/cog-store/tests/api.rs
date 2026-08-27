@@ -1,7 +1,9 @@
 //! Contract tests for the cog-store public API — the seam other crates depend on.
 
-use cog_core::{GraphStatus, Islands, Status};
-use cog_store::{Error, Store};
+use std::collections::BTreeSet;
+
+use cog_core::{GraphStatus, Islands, Status, TopicError};
+use cog_store::{Error, LogFilter, Store};
 use serde_json::json;
 
 const ACTOR: &str = "tester";
@@ -140,7 +142,9 @@ fn islands_are_separate_from_the_primary_axis() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     // An island: a node with no path to omega.
-    let orphan = s.add_node(ACTOR, &g.id, "n", &json!({"n": "orphan"})).unwrap();
+    let orphan = s
+        .add_node(ACTOR, &g.id, "n", &json!({"n": "orphan"}))
+        .unwrap();
 
     assert_eq!(s.islands(&g.id).unwrap(), vec![orphan.id.clone()]);
     assert!(!s.is_ready(&orphan.id).unwrap(), "islands are never ready");
@@ -280,7 +284,9 @@ fn node_name_round_trips_and_omega_and_clone_carry_it() {
 fn cloned_sinks_are_islands_until_wired() {
     let mut s = store();
     let src = s.create_graph(ACTOR, "proto", "", None).unwrap();
-    let sink = s.add_node(ACTOR, &src.id, "n", &json!({"n": "sink"})).unwrap();
+    let sink = s
+        .add_node(ACTOR, &src.id, "n", &json!({"n": "sink"}))
+        .unwrap();
     s.add_edge(ACTOR, &src.id, &sink.id, &src.omega).unwrap();
     s.mark_prototype(ACTOR, &src.id).unwrap();
 
@@ -293,7 +299,8 @@ fn cloned_sinks_are_islands_until_wired() {
     assert!(!s.is_ready(&cloned_sink).unwrap());
 
     // Wiring it to the target omega removes it from the islands.
-    s.add_edge(ACTOR, &tgt.id, &cloned_sink, &tgt.omega).unwrap();
+    s.add_edge(ACTOR, &tgt.id, &cloned_sink, &tgt.omega)
+        .unwrap();
     assert!(!s.islands(&tgt.id).unwrap().contains(&cloned_sink));
 }
 
@@ -362,7 +369,13 @@ fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
     let kinds: Vec<&str> = log.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(
         kinds,
-        vec!["graph_created", "node_added", "node_added", "edge_added", "status_changed"]
+        vec![
+            "graph_created",
+            "node_added",
+            "node_added",
+            "edge_added",
+            "status_changed"
+        ]
     );
     // seq is 0,1,2,... and strictly increasing.
     for (i, entry) in log.iter().enumerate() {
@@ -377,6 +390,77 @@ fn graph_log_records_structural_and_status_events_with_monotonic_seq() {
 }
 
 #[test]
+fn graph_log_filtered_applies_since_limit_and_kind() {
+    let mut s = store();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
+    s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
+    s.claim(ACTOR, &a.id).unwrap();
+    // Full log: graph_created(0), node_added(1), node_added(2), edge_added(3), status_changed(4).
+    let full = s.graph_log(&g.id).unwrap();
+    assert_eq!(full.len(), 5);
+
+    // since: strictly greater than the cursor.
+    let after1 = s
+        .graph_log_filtered(
+            &g.id,
+            &LogFilter {
+                since: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after1.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+
+    // limit: oldest first, bounded.
+    let first2 = s
+        .graph_log_filtered(
+            &g.id,
+            &LogFilter {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(first2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![0, 1]);
+
+    // kind: OR allowlist.
+    let adds = s
+        .graph_log_filtered(
+            &g.id,
+            &LogFilter {
+                kinds: vec!["node_added".into(), "edge_added".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        adds.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["node_added", "node_added", "edge_added"]
+    );
+
+    // Composed: since + kind + limit.
+    let composed = s
+        .graph_log_filtered(
+            &g.id,
+            &LogFilter {
+                since: Some(1),
+                limit: Some(1),
+                kinds: vec!["node_added".into()],
+            },
+        )
+        .unwrap();
+    assert_eq!(composed.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
+
+    // Default filter equals the unfiltered read.
+    let all = s.graph_log_filtered(&g.id, &LogFilter::default()).unwrap();
+    assert_eq!(all.len(), 5);
+}
+
+#[test]
 fn graph_edit_is_partial() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "orig", "origdesc", None).unwrap();
@@ -384,7 +468,10 @@ fn graph_edit_is_partial() {
     s.edit_graph(ACTOR, &g.id, Some("renamed"), None).unwrap();
     let got = s.get_graph(&g.id).unwrap().unwrap();
     assert_eq!(got.name, "renamed");
-    assert_eq!(got.description, "origdesc", "None must leave description unchanged");
+    assert_eq!(
+        got.description, "origdesc",
+        "None must leave description unchanged"
+    );
 
     s.edit_graph(ACTOR, &g.id, None, Some("newdesc")).unwrap();
     let got = s.get_graph(&g.id).unwrap().unwrap();
@@ -428,8 +515,12 @@ fn discovery_reads_list_graphs_and_nodes() {
 fn same_content_nodes_get_distinct_ids() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, "n", &json!({"same": true})).unwrap();
-    let b = s.add_node(ACTOR, &g.id, "n", &json!({"same": true})).unwrap();
+    let a = s
+        .add_node(ACTOR, &g.id, "n", &json!({"same": true}))
+        .unwrap();
+    let b = s
+        .add_node(ACTOR, &g.id, "n", &json!({"same": true}))
+        .unwrap();
     assert_ne!(a.id, b.id);
 }
 
@@ -437,7 +528,9 @@ fn same_content_nodes_get_distinct_ids() {
 fn claim_next_takes_the_smallest_ready_node_then_none() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    let a = s.add_node(ACTOR, &g.id, "alpha", &json!({"n": "a"})).unwrap();
+    let a = s
+        .add_node(ACTOR, &g.id, "alpha", &json!({"n": "a"}))
+        .unwrap();
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
 
     // Only `a` is ready (omega waits on it); claim-next returns it, now claimed.
@@ -469,7 +562,11 @@ fn claim_next_is_deterministic_smallest_id() {
     s.add_edge(ACTOR, &g.id, &a.id, &g.omega).unwrap();
     s.add_edge(ACTOR, &g.id, &b.id, &g.omega).unwrap();
 
-    let smaller = if a.id.as_str() < b.id.as_str() { &a.id } else { &b.id };
+    let smaller = if a.id.as_str() < b.id.as_str() {
+        &a.id
+    } else {
+        &b.id
+    };
     let picked = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
     assert_eq!(&picked.id, smaller);
 }
@@ -566,7 +663,13 @@ fn claim_sets_a_lease_that_transitions_clear() {
 
     // Closing a claimed node also clears it.
     s.claim(ACTOR, &a.id).unwrap();
-    assert!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at.is_some());
+    assert!(
+        s.get_node(&a.id)
+            .unwrap()
+            .unwrap()
+            .lease_expires_at
+            .is_some()
+    );
     s.close(ACTOR, &a.id, Status::Done, None).unwrap();
     assert_eq!(s.get_node(&a.id).unwrap().unwrap().lease_expires_at, None);
 }
@@ -580,7 +683,10 @@ fn claim_next_returns_a_node_carrying_its_lease() {
 
     let claimed = s.claim_next(ACTOR, &g.id).unwrap().unwrap();
     assert_eq!(claimed.id, a.id);
-    assert!(claimed.lease_expires_at.is_some(), "claim_next must carry the lease");
+    assert!(
+        claimed.lease_expires_at.is_some(),
+        "claim_next must carry the lease"
+    );
 }
 
 #[test]
@@ -604,11 +710,21 @@ fn heartbeat_extends_a_claimed_lease() {
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     let a = s.add_node(ACTOR, &g.id, "n", &json!({})).unwrap();
     s.claim(ACTOR, &a.id).unwrap();
-    let first = s.get_node(&a.id).unwrap().unwrap().lease_expires_at.unwrap();
+    let first = s
+        .get_node(&a.id)
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .unwrap();
 
     // A second heartbeat sets a lease no earlier than the claim's.
     s.heartbeat(ACTOR, &a.id).unwrap();
-    let second = s.get_node(&a.id).unwrap().unwrap().lease_expires_at.unwrap();
+    let second = s
+        .get_node(&a.id)
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .unwrap();
     assert!(second >= first, "heartbeat must not shorten the lease");
     assert_eq!(s.get_node(&a.id).unwrap().unwrap().status, Status::Claimed);
 }
@@ -641,18 +757,27 @@ fn reopen_then_close_overwrites_output() {
 
     s.close(ACTOR, &a.id, Status::Done, Some(&json!({"v": 1})))
         .unwrap();
-    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 1})));
+    assert_eq!(
+        s.get_node(&a.id).unwrap().unwrap().output,
+        Some(json!({"v": 1}))
+    );
 
     // A re-close with no output leaves the prior output in place.
     s.reopen(ACTOR, &a.id).unwrap();
     s.close(ACTOR, &a.id, Status::Done, None).unwrap();
-    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 1})));
+    assert_eq!(
+        s.get_node(&a.id).unwrap().unwrap().output,
+        Some(json!({"v": 1}))
+    );
 
     // A re-close with a new output overwrites (one output per node).
     s.reopen(ACTOR, &a.id).unwrap();
     s.close(ACTOR, &a.id, Status::Done, Some(&json!({"v": 2})))
         .unwrap();
-    assert_eq!(s.get_node(&a.id).unwrap().unwrap().output, Some(json!({"v": 2})));
+    assert_eq!(
+        s.get_node(&a.id).unwrap().unwrap().output,
+        Some(json!({"v": 2}))
+    );
 }
 
 #[test]
@@ -747,7 +872,8 @@ fn add_note_on_absent_or_tombstoned_node_is_not_found() {
     // A note lands, then the node is tombstoned: further notes are rejected but
     // the retained log still reads back.
     let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
-    s.add_note(ACTOR, &a.id, "t", &json!({"keep": true})).unwrap();
+    s.add_note(ACTOR, &a.id, "t", &json!({"keep": true}))
+        .unwrap();
     s.tombstone_node(ACTOR, &a.id).unwrap();
     assert!(matches!(
         s.add_note(ACTOR, &a.id, "t", &json!({})),
@@ -780,7 +906,12 @@ fn graph_note_is_owned_by_graph_and_appears_in_its_log() {
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
 
     let entry = s
-        .add_graph_note("operator", &g.id, "decision", &json!({"why": "shared context"}))
+        .add_graph_note(
+            "operator",
+            &g.id,
+            "decision",
+            &json!({"why": "shared context"}),
+        )
         .unwrap();
     assert_eq!(entry.actor, "operator");
     assert_eq!(entry.kind, "note");
@@ -797,8 +928,10 @@ fn graph_note_is_owned_by_graph_and_appears_in_its_log() {
 fn graph_notes_filter_topic_and_empty_means_unfiltered() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
-    s.add_graph_note(ACTOR, &g.id, "decision", &json!({"i": 0})).unwrap();
-    s.add_graph_note(ACTOR, &g.id, "progress", &json!({"i": 1})).unwrap();
+    s.add_graph_note(ACTOR, &g.id, "decision", &json!({"i": 0}))
+        .unwrap();
+    s.add_graph_note(ACTOR, &g.id, "progress", &json!({"i": 1}))
+        .unwrap();
 
     assert_eq!(s.graph_notes(&g.id, None).unwrap().len(), 2);
     assert_eq!(s.graph_notes(&g.id, Some("")).unwrap().len(), 2);
@@ -833,9 +966,12 @@ fn node_notes_filters_by_topic_and_treats_empty_as_absent() {
     let mut s = store();
     let g = s.create_graph(ACTOR, "g", "", None).unwrap();
     let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
-    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 0})).unwrap();
-    s.add_note(ACTOR, &a.id, "decision", &json!({"i": 1})).unwrap();
-    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 2})).unwrap();
+    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 0}))
+        .unwrap();
+    s.add_note(ACTOR, &a.id, "decision", &json!({"i": 1}))
+        .unwrap();
+    s.add_note(ACTOR, &a.id, "deviation", &json!({"i": 2}))
+        .unwrap();
 
     // No filter and empty-topic filter both return every note, seq-ordered.
     let all = s.node_notes(&a.id, None).unwrap();
@@ -899,9 +1035,68 @@ fn graph_node_notes_omits_tombstoned_nodes_and_filters_by_topic() {
     assert_eq!(dev[0].notes.len(), 1);
     assert_eq!(dev[0].notes[0].topic.as_deref(), Some("deviation"));
     assert_eq!(
-        s.graph_node_notes(&g.id, Some("")).unwrap()[0]
-            .notes
-            .len(),
+        s.graph_node_notes(&g.id, Some("")).unwrap()[0].notes.len(),
         2
     );
+}
+
+#[test]
+fn configured_topics_gate_both_node_and_graph_note_writes() {
+    let valid_topics = BTreeSet::from(["decision".to_owned()]);
+    let mut s = Store::open_in_memory_with_valid_note_topics(Some(valid_topics)).unwrap();
+    let g = s.create_graph(ACTOR, "g", "", None).unwrap();
+    let a = s.add_node(ACTOR, &g.id, "a", &json!({})).unwrap();
+
+    s.add_graph_note(ACTOR, &g.id, "decision", &json!({}))
+        .unwrap();
+    s.add_note(ACTOR, &a.id, "decision", &json!({})).unwrap();
+
+    assert!(matches!(
+        s.add_graph_note(ACTOR, &g.id, "progress", &json!({})),
+        Err(Error::InvalidTopic(TopicError::NotAllowed(topic))) if topic == "progress"
+    ));
+    assert!(matches!(
+        s.add_note(ACTOR, &a.id, "progress", &json!({})),
+        Err(Error::InvalidTopic(TopicError::NotAllowed(topic))) if topic == "progress"
+    ));
+}
+
+#[test]
+fn valid_note_topics_reports_effective_policy_in_sorted_order() {
+    assert_eq!(store().valid_note_topics(), None);
+
+    let valid_topics = BTreeSet::from(["verification".to_owned(), "decision".to_owned()]);
+    let s = Store::open_in_memory_with_valid_note_topics(Some(valid_topics)).unwrap();
+    assert_eq!(
+        s.valid_note_topics(),
+        Some(vec!["decision".to_owned(), "verification".to_owned()])
+    );
+}
+
+#[test]
+fn configured_topics_do_not_revalidate_existing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cog.db");
+    let (graph, node) = {
+        let mut s = Store::open(&path).unwrap();
+        let graph = s.create_graph(ACTOR, "g", "", None).unwrap();
+        let node = s.add_node(ACTOR, &graph.id, "a", &json!({})).unwrap();
+        s.add_graph_note(ACTOR, &graph.id, "legacy-topic", &json!({"old": true}))
+            .unwrap();
+        s.add_note(ACTOR, &node.id, "legacy-topic", &json!({"old": true}))
+            .unwrap();
+        (graph.id, node.id)
+    };
+
+    let valid_topics = BTreeSet::from(["decision".to_owned()]);
+    let mut s = Store::open_with_valid_note_topics(&path, Some(valid_topics)).unwrap();
+    assert_eq!(
+        s.graph_notes(&graph, Some("legacy-topic")).unwrap().len(),
+        1
+    );
+    assert_eq!(s.node_notes(&node, Some("legacy-topic")).unwrap().len(), 1);
+    assert!(matches!(
+        s.add_note(ACTOR, &node, "legacy-topic", &json!({})),
+        Err(Error::InvalidTopic(TopicError::NotAllowed(_)))
+    ));
 }

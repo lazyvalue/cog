@@ -10,14 +10,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Default server base URL when no flag, env, or config supplies one.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:7666";
 
 /// The command-line surface. Mirrors the spec-cli command table exactly.
 #[derive(Debug, Parser)]
-#[command(name = "cog", version, about = "The cog client — talks to cogd over HTTP.")]
+#[command(
+    name = "cog",
+    version,
+    about = "The cog client — talks to cogd over HTTP."
+)]
 pub struct Cli {
     /// Server base URL (default http://127.0.0.1:7666).
     #[arg(long, global = true, env = "COG_ADDR")]
@@ -37,6 +41,30 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Recall or follow the installation-wide mutation event feed.
+    Events {
+        /// Return only events after this installation cursor.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Return at most this many initial events (oldest first).
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Include only these mutation kinds (repeatable).
+        #[arg(long)]
+        kind: Vec<String>,
+        /// Include only these entity kinds (repeatable).
+        #[arg(long = "entity-kind")]
+        entity_kinds: Vec<String>,
+        /// Include events affecting an exact Topic Address or recursive Topic path.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Include events affecting one Agent Address.
+        #[arg(long)]
+        address: Option<String>,
+        /// Replay then follow new events as Server-Sent Events.
+        #[arg(long)]
+        follow: bool,
+    },
     /// Graph commands.
     Graph {
         #[command(subcommand)]
@@ -57,6 +85,41 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AdminCmd,
     },
+    /// Configuration inspection commands.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Agent Address directory and delivery commands.
+    Address {
+        #[command(subcommand)]
+        cmd: AddressCmd,
+    },
+    /// Durable inter-agent Mail commands.
+    Mail {
+        #[command(subcommand)]
+        cmd: MailCmd,
+    },
+    /// Fetch-only system-wide Bulletin commands.
+    Bulletin {
+        #[command(subcommand)]
+        cmd: BulletinCmd,
+    },
+    /// Hierarchical Topic addressing commands.
+    Topic {
+        #[command(subcommand)]
+        cmd: TopicCmd,
+    },
+    /// Shared append-only Chat commands.
+    Chat {
+        #[command(subcommand)]
+        cmd: ChatCmd,
+    },
+    /// Typed Cog Object lookup commands.
+    Object {
+        #[command(subcommand)]
+        cmd: ObjectCmd,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -69,6 +132,9 @@ pub enum GraphCmd {
         /// Omega (terminal) node content: inline JSON, @file, or - for stdin.
         #[arg(long)]
         omega: Option<String>,
+        /// Bind the new graph to a Topic Address (repeatable).
+        #[arg(long = "topic")]
+        topics: Vec<String>,
     },
     /// Edit a graph's name and/or description.
     Edit {
@@ -110,8 +176,22 @@ pub enum GraphCmd {
     },
     /// List a graph's edges.
     Edges { id: String },
-    /// Read a graph's log.
-    Log { id: String },
+    /// Read a graph's log, or (with --follow) stream it live as an event feed.
+    Log {
+        id: String,
+        /// Return only entries after this seq (forward-only).
+        #[arg(long)]
+        since: Option<i64>,
+        /// Return at most this many entries (oldest first).
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Include only these entry kinds (repeatable; default: all kinds).
+        #[arg(long)]
+        kind: Vec<String>,
+        /// Stream new entries live as an SSE feed until interrupted.
+        #[arg(long)]
+        follow: bool,
+    },
     /// Add a note directly to a graph.
     AddNote {
         id: String,
@@ -222,14 +302,34 @@ pub enum NodeCmd {
     Get { id: String },
     /// Read a node's inputs (predecessors' outputs).
     Inputs { id: String },
-    /// Read a node's log.
-    Log { id: String },
+    /// Read a node's log, or (with --follow) stream it live as an event feed.
+    Log {
+        id: String,
+        /// Return only entries after this seq (forward-only).
+        #[arg(long)]
+        since: Option<i64>,
+        /// Return at most this many entries (oldest first).
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Include only these entry kinds (repeatable; default: all kinds).
+        #[arg(long)]
+        kind: Vec<String>,
+        /// Stream new entries live as an SSE feed until interrupted.
+        #[arg(long)]
+        follow: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AdminCmd {
     /// Checkpoint the WAL into the database.
     Checkpoint,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Show the running server's effective valid note topics.
+    ValidTopics,
 }
 
 #[derive(Debug, Subcommand)]
@@ -246,6 +346,234 @@ pub enum EdgeCmd {
         from: String,
         to: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AddressProvider {
+    Codex,
+    Claude,
+}
+
+impl AddressProvider {
+    fn as_str(self) -> &'static str {
+        match self {
+            AddressProvider::Codex => "codex",
+            AddressProvider::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AddressCmd {
+    /// Register or recover the address bound to one provider session.
+    Register {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        provider: AddressProvider,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        cwd: String,
+    },
+    /// List the installation-wide address directory.
+    List,
+    /// Get one address.
+    Get { id: String },
+    /// Terminally retire one address.
+    Retire { id: String },
+    /// Show presence, cursor, retry, and block state.
+    DeliveryStatus { id: String },
+    /// Clear a delivery block and ask the broker to retry.
+    RetryDelivery { id: String },
+    /// Explicitly skip the currently blocked event.
+    SkipDelivery { id: String, event_id: i64 },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MailCmd {
+    /// Create Mail and its first entry; omitting --to creates a Bulletin.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long = "to")]
+        to: Vec<String>,
+        /// Opaque entry content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+        /// Typed object reference as kind:id (repeatable).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+        /// Bind the new Bulletin to a Topic Address (repeatable).
+        #[arg(long = "topic")]
+        topics: Vec<String>,
+    },
+    /// Append an immutable entry to existing Mail.
+    AddEntry {
+        mail: String,
+        #[arg(long)]
+        from: String,
+        /// Opaque entry content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+        /// Typed object reference as kind:id (repeatable).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+    },
+    /// Get Mail with all entries and one-level reference resolution.
+    Get { id: String },
+    /// List Mail discovery rows.
+    List,
+    /// Read addressed entries for one address.
+    Inbox {
+        address: String,
+        #[arg(long)]
+        since: Option<i64>,
+        #[arg(long)]
+        limit: Option<i64>,
+    },
+    /// Explicitly fetch system-wide Bulletins.
+    Bulletins {
+        #[arg(long)]
+        since: Option<i64>,
+        #[arg(long)]
+        limit: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BulletinCmd {
+    /// Create a Bulletin at one hierarchical Topic Address.
+    Create {
+        address: String,
+        /// Display name; defaults to the Topic Address leaf key.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        from: String,
+        /// Opaque entry content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+        /// Typed object reference as kind:locator (repeatable).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+    },
+    /// Get a Bulletin by Object ID or Topic Address.
+    Get { bulletin: String },
+    /// Append an immutable update to a Bulletin.
+    AddEntry {
+        bulletin: String,
+        #[arg(long)]
+        from: String,
+        /// Opaque entry content: inline JSON, @file, or - for stdin.
+        #[arg(long)]
+        content: String,
+        /// Typed object reference as kind:locator (repeatable).
+        #[arg(long = "ref")]
+        references: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TopicKind {
+    Graph,
+    Bulletin,
+    Chat,
+}
+
+impl TopicKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::Bulletin => "bulletin",
+            Self::Chat => "chat",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TopicCmd {
+    /// Resolve one exact Topic Address and expand its target.
+    Resolve { address: String },
+    /// Recursively list live bindings below a Topic path.
+    List {
+        prefix: String,
+        #[arg(long)]
+        kind: Option<TopicKind>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
+    },
+    /// Bind one immutable Topic Address to an object.
+    Bind {
+        address: String,
+        #[arg(long)]
+        graph: Option<String>,
+        #[arg(long)]
+        bulletin: Option<String>,
+        #[arg(long)]
+        chat: Option<String>,
+    },
+    /// Tombstone one Topic binding permanently.
+    Remove { address: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChatCmd {
+    /// Create a Chat at a Topic Address and auto-join its creator.
+    Create {
+        address: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        from: String,
+        /// Bind an additional Topic Address atomically (repeatable).
+        #[arg(long = "address")]
+        addresses: Vec<String>,
+    },
+    /// Join an Agent Address to receive future entries and send messages.
+    Join {
+        chat: String,
+        #[arg(long)]
+        address: String,
+    },
+    /// Leave a Chat, stopping automatic delivery and sending permission.
+    Leave {
+        chat: String,
+        #[arg(long)]
+        address: String,
+    },
+    /// List current members.
+    Members { chat: String },
+    /// Send an immutable entry as a current member.
+    Send {
+        chat: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        content: String,
+        #[arg(long = "ref")]
+        references: Vec<String>,
+    },
+    /// Get the complete Chat object.
+    Get { chat: String },
+    /// Replay Chat history without changing delivery state.
+    History {
+        chat: String,
+        #[arg(long)]
+        since: Option<i64>,
+        #[arg(long)]
+        limit: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ObjectCmd {
+    /// Resolve one typed Cog Object.
+    Get { kind: String, id: String },
 }
 
 /// A node close resolution.
@@ -315,8 +643,8 @@ pub fn find_config(start: &Path) -> Option<PathBuf> {
 pub fn load_config(start: &Path) -> Result<FileConfig> {
     match find_config(start) {
         Some(path) => {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
             parse_config(&text).with_context(|| format!("parsing {}", path.display()))
         }
         None => Ok(FileConfig::default()),
@@ -328,17 +656,17 @@ pub fn load_config(start: &Path) -> Result<FileConfig> {
 pub fn parse_config(text: &str) -> Result<FileConfig> {
     let doc = kdl::KdlDocument::parse(text).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let mut cfg = FileConfig::default();
-    if let Some(client) = doc.get("client") {
-        if let Some(children) = client.children() {
-            cfg.url = children
-                .get_arg("url")
-                .and_then(|v| v.as_string())
-                .map(str::to_owned);
-            cfg.actor = children
-                .get_arg("actor")
-                .and_then(|v| v.as_string())
-                .map(str::to_owned);
-        }
+    if let Some(client) = doc.get("client")
+        && let Some(children) = client.children()
+    {
+        cfg.url = children
+            .get_arg("url")
+            .and_then(|v| v.as_string())
+            .map(str::to_owned);
+        cfg.actor = children
+            .get_arg("actor")
+            .and_then(|v| v.as_string())
+            .map(str::to_owned);
     }
     Ok(cfg)
 }
@@ -386,12 +714,80 @@ pub fn resolve_json_input(spec: &str) -> Result<Value> {
 /// arguments (inline, `@file`, or `-`).
 pub fn build_request(command: &Command) -> Result<Request> {
     let req = match command {
+        Command::Events {
+            since,
+            limit,
+            kind,
+            entity_kinds,
+            topic,
+            address,
+            follow,
+        } => get(format!(
+            "/v1/events{}",
+            installation_event_query(since, limit, kind, entity_kinds, topic, address, *follow,)?
+        )),
         Command::Graph { cmd } => build_graph(cmd)?,
         Command::Node { cmd } => build_node(cmd)?,
         Command::Edge { cmd } => build_edge(cmd),
         Command::Admin { cmd } => build_admin(cmd),
+        Command::Config { cmd } => build_config(cmd),
+        Command::Address { cmd } => build_address(cmd),
+        Command::Mail { cmd } => build_mail(cmd)?,
+        Command::Bulletin { cmd } => build_bulletin(cmd)?,
+        Command::Topic { cmd } => build_topic(cmd)?,
+        Command::Chat { cmd } => build_chat(cmd)?,
+        Command::Object { cmd } => build_object(cmd),
     };
     Ok(req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn installation_event_query(
+    since: &Option<i64>,
+    limit: &Option<i64>,
+    kinds: &[String],
+    entity_kinds: &[String],
+    topic: &Option<String>,
+    address: &Option<String>,
+    follow: bool,
+) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(since) = since {
+        parts.push(format!("since={since}"));
+    }
+    if let Some(limit) = limit {
+        parts.push(format!("limit={limit}"));
+    }
+    for kind in kinds {
+        parts.push(format!("kind={}", encode_query(kind)));
+    }
+    for kind in entity_kinds {
+        parts.push(format!("entity_kind={}", encode_query(kind)));
+    }
+    if let Some(topic) = topic {
+        let unmarked = topic.strip_prefix('%').unwrap_or(topic);
+        if unmarked.contains("::") {
+            unmarked
+                .parse::<cog_core::TopicAddress>()
+                .map_err(|error| anyhow::anyhow!("invalid Topic Address: {error}"))?;
+        } else {
+            unmarked
+                .parse::<cog_core::TopicPath>()
+                .map_err(|error| anyhow::anyhow!("invalid Topic path: {error}"))?;
+        }
+        parts.push(format!("topic={}", encode_query(topic)));
+    }
+    if let Some(address) = address {
+        parts.push(format!("address={}", encode_query(address)));
+    }
+    if follow {
+        parts.push("follow=true".to_owned());
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    })
 }
 
 fn build_graph(cmd: &GraphCmd) -> Result<Request> {
@@ -400,6 +796,7 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             name,
             description,
             omega,
+            topics,
         } => {
             let mut body = json!({
                 "name": name,
@@ -407,6 +804,9 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             });
             if let Some(omega) = omega {
                 body["omega_content"] = resolve_json_input(omega)?;
+            }
+            if !topics.is_empty() {
+                body["topics"] = json!(topics);
             }
             post("/v1/graph/create", body)
         }
@@ -440,23 +840,36 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             };
             get(path)
         }
-        GraphCmd::Get { id } => get(format!("/v1/graph/{id}")),
-        GraphCmd::Status { id } => get(format!("/v1/graph/{id}/status")),
-        GraphCmd::Ready { id } => get(format!("/v1/graph/{id}/ready")),
-        GraphCmd::Islands { id } => get(format!("/v1/graph/{id}/islands")),
+        GraphCmd::Get { id } => get(format!("/v1/graph/{}", encode_path_segment(id))),
+        GraphCmd::Status { id } => get(format!("/v1/graph/{}/status", encode_path_segment(id))),
+        GraphCmd::Ready { id } => get(format!("/v1/graph/{}/ready", encode_path_segment(id))),
+        GraphCmd::Islands { id } => get(format!("/v1/graph/{}/islands", encode_path_segment(id))),
         GraphCmd::Nodes {
             id,
             include_tombstoned,
         } => {
             let path = if *include_tombstoned {
-                format!("/v1/graph/{id}/nodes?include_tombstoned=true")
+                format!(
+                    "/v1/graph/{}/nodes?include_tombstoned=true",
+                    encode_path_segment(id)
+                )
             } else {
-                format!("/v1/graph/{id}/nodes")
+                format!("/v1/graph/{}/nodes", encode_path_segment(id))
             };
             get(path)
         }
-        GraphCmd::Edges { id } => get(format!("/v1/graph/{id}/edges")),
-        GraphCmd::Log { id } => get(format!("/v1/graph/{id}/log")),
+        GraphCmd::Edges { id } => get(format!("/v1/graph/{}/edges", encode_path_segment(id))),
+        GraphCmd::Log {
+            id,
+            since,
+            limit,
+            kind,
+            follow,
+        } => get(format!(
+            "/v1/graph/{}/log{}",
+            encode_path_segment(id),
+            log_query(since, limit, kind, *follow)
+        )),
         GraphCmd::AddNote { id, topic, data } => {
             cog_core::validate_topic(topic).map_err(|e| anyhow::anyhow!("invalid topic: {e}"))?;
             post(
@@ -466,19 +879,31 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
         }
         GraphCmd::ReadNotes { id, topic } => {
             let path = match topic {
-                Some(topic) => format!("/v1/graph/{id}/notes?topic={}", encode_query(topic)),
-                None => format!("/v1/graph/{id}/notes"),
+                Some(topic) => format!(
+                    "/v1/graph/{}/notes?topic={}",
+                    encode_path_segment(id),
+                    encode_query(topic)
+                ),
+                None => format!("/v1/graph/{}/notes", encode_path_segment(id)),
             };
             get(path)
         }
         GraphCmd::ReadNodeNotes { id, topic } => {
             let path = match topic {
-                Some(topic) => format!("/v1/graph/{id}/node-notes?topic={}", encode_query(topic)),
-                None => format!("/v1/graph/{id}/node-notes"),
+                Some(topic) => format!(
+                    "/v1/graph/{}/node-notes?topic={}",
+                    encode_path_segment(id),
+                    encode_query(topic)
+                ),
+                None => format!("/v1/graph/{}/node-notes", encode_path_segment(id)),
             };
             get(path)
         }
-        GraphCmd::Render { id, mermaid, frontiers } => {
+        GraphCmd::Render {
+            id,
+            mermaid,
+            frontiers,
+        } => {
             let mode = if *frontiers {
                 "frontiers"
             } else if *mermaid {
@@ -486,13 +911,16 @@ fn build_graph(cmd: &GraphCmd) -> Result<Request> {
             } else {
                 "ascii"
             };
-            get(format!("/v1/graph/{id}/render?mode={mode}"))
+            get(format!(
+                "/v1/graph/{}/render?mode={mode}",
+                encode_path_segment(id)
+            ))
         }
         GraphCmd::Import { spec } => post("/v1/graph/import", resolve_json_input(spec)?),
         GraphCmd::ReclaimStale { graph } => {
             post("/v1/graph/reclaim-stale", json!({ "graph": graph }))
         }
-        GraphCmd::Watch { id } => get(format!("/v1/graph/{id}/events")),
+        GraphCmd::Watch { id } => get(format!("/v1/graph/{}/events", encode_path_segment(id))),
     };
     Ok(req)
 }
@@ -566,9 +994,42 @@ fn build_node(cmd: &NodeCmd) -> Result<Request> {
         }
         NodeCmd::Get { id } => get(format!("/v1/node/{id}")),
         NodeCmd::Inputs { id } => get(format!("/v1/node/{id}/inputs")),
-        NodeCmd::Log { id } => get(format!("/v1/node/{id}/log")),
+        NodeCmd::Log {
+            id,
+            since,
+            limit,
+            kind,
+            follow,
+        } => get(format!(
+            "/v1/node/{id}/log{}",
+            log_query(since, limit, kind, *follow)
+        )),
     };
     Ok(req)
+}
+
+/// Build the event-feed query string for a `log` command. Returns "" when no
+/// filter or follow is set, otherwise a `?`-prefixed string. `kind` is repeated
+/// once per value; `since`/`limit` appear at most once.
+fn log_query(since: &Option<i64>, limit: &Option<i64>, kinds: &[String], follow: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = since {
+        parts.push(format!("since={s}"));
+    }
+    if let Some(l) = limit {
+        parts.push(format!("limit={l}"));
+    }
+    for k in kinds {
+        parts.push(format!("kind={}", encode_query(k)));
+    }
+    if follow {
+        parts.push("follow=true".to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
 }
 
 fn build_admin(cmd: &AdminCmd) -> Request {
@@ -578,6 +1039,12 @@ fn build_admin(cmd: &AdminCmd) -> Request {
             path: "/v1/admin/checkpoint".to_owned(),
             body: None,
         },
+    }
+}
+
+fn build_config(cmd: &ConfigCmd) -> Request {
+    match cmd {
+        ConfigCmd::ValidTopics => get("/v1/config/valid-topics".to_owned()),
     }
 }
 
@@ -594,6 +1061,258 @@ fn build_edge(cmd: &EdgeCmd) -> Request {
     }
 }
 
+fn build_address(cmd: &AddressCmd) -> Request {
+    match cmd {
+        AddressCmd::Register {
+            name,
+            provider,
+            session,
+            cwd,
+        } => post(
+            "/v1/address/register",
+            json!({"name":name,"provider":provider.as_str(),"session":session,"cwd":cwd}),
+        ),
+        AddressCmd::List => get("/v1/addresses".to_owned()),
+        AddressCmd::Get { id } => get(format!("/v1/address/{id}")),
+        AddressCmd::Retire { id } => post("/v1/address/retire", json!({"id":id})),
+        AddressCmd::DeliveryStatus { id } => get(format!("/v1/address/{id}/delivery-status")),
+        AddressCmd::RetryDelivery { id } => post("/v1/address/retry-delivery", json!({"id":id})),
+        AddressCmd::SkipDelivery { id, event_id } => post(
+            "/v1/address/skip-delivery",
+            json!({"id":id,"event_id":event_id}),
+        ),
+    }
+}
+
+fn build_mail(cmd: &MailCmd) -> Result<Request> {
+    Ok(match cmd {
+        MailCmd::Create {
+            name,
+            from,
+            to,
+            content,
+            references,
+            topics,
+        } => {
+            let mut body = json!({"name":name,"from":from,"to":to,
+                "content":resolve_json_input(content)?,
+                "references":parse_references(references)?});
+            if !topics.is_empty() {
+                body["topics"] = json!(topics);
+            }
+            post("/v1/mail/create", body)
+        }
+        MailCmd::AddEntry {
+            mail,
+            from,
+            content,
+            references,
+        } => post(
+            "/v1/mail/add-entry",
+            json!({"mail":mail,"from":from,"content":resolve_json_input(content)?,
+                "references":parse_references(references)?}),
+        ),
+        MailCmd::Get { id } => get(format!("/v1/mail/{}", encode_path_segment(id))),
+        MailCmd::List => get("/v1/mails".to_owned()),
+        MailCmd::Inbox {
+            address,
+            since,
+            limit,
+        } => get(format!(
+            "/v1/mail/inbox/{address}{}",
+            feed_query(since, limit)
+        )),
+        MailCmd::Bulletins { since, limit } => {
+            get(format!("/v1/mail/bulletins{}", feed_query(since, limit)))
+        }
+    })
+}
+
+fn build_bulletin(cmd: &BulletinCmd) -> Result<Request> {
+    Ok(match cmd {
+        BulletinCmd::Create {
+            address,
+            name,
+            from,
+            content,
+            references,
+        } => {
+            let topic = address
+                .parse::<cog_core::TopicAddress>()
+                .map_err(|error| anyhow::anyhow!("invalid Topic Address: {error}"))?;
+            post(
+                "/v1/mail/create",
+                json!({
+                    "name":name.as_deref().unwrap_or_else(|| topic.leaf_key()),
+                    "from":from,
+                    "to":[],
+                    "content":resolve_json_input(content)?,
+                    "references":parse_references(references)?,
+                    "topics":[topic],
+                }),
+            )
+        }
+        BulletinCmd::Get { bulletin } => get(format!("/v1/mail/{}", encode_path_segment(bulletin))),
+        BulletinCmd::AddEntry {
+            bulletin,
+            from,
+            content,
+            references,
+        } => post(
+            "/v1/mail/add-entry",
+            json!({"mail":bulletin,"from":from,"content":resolve_json_input(content)?,
+                "references":parse_references(references)?}),
+        ),
+    })
+}
+
+fn build_topic(cmd: &TopicCmd) -> Result<Request> {
+    Ok(match cmd {
+        TopicCmd::Resolve { address } => get(format!(
+            "/v1/topic/resolve?address={}",
+            encode_query(address)
+        )),
+        TopicCmd::List {
+            prefix,
+            kind,
+            after,
+            limit,
+        } => {
+            let mut parts = vec![format!("prefix={}", encode_query(prefix))];
+            if let Some(kind) = kind {
+                parts.push(format!("kind={}", kind.as_str()));
+            }
+            if let Some(after) = after {
+                parts.push(format!("after={}", encode_query(after)));
+            }
+            if let Some(limit) = limit {
+                parts.push(format!("limit={limit}"));
+            }
+            get(format!("/v1/topics?{}", parts.join("&")))
+        }
+        TopicCmd::Bind {
+            address,
+            graph,
+            bulletin,
+            chat,
+        } => {
+            let targets = [
+                graph.as_ref().map(|id| (TopicKind::Graph, id)),
+                bulletin.as_ref().map(|id| (TopicKind::Bulletin, id)),
+                chat.as_ref().map(|id| (TopicKind::Chat, id)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            anyhow::ensure!(
+                targets.len() == 1,
+                "topic bind requires exactly one of --graph, --bulletin, or --chat"
+            );
+            let (kind, object) = targets[0];
+            post(
+                "/v1/topic/bind",
+                json!({"address":address,"kind":kind.as_str(),"object":object}),
+            )
+        }
+        TopicCmd::Remove { address } => post("/v1/topic/remove", json!({"address":address})),
+    })
+}
+
+fn build_chat(cmd: &ChatCmd) -> Result<Request> {
+    Ok(match cmd {
+        ChatCmd::Create {
+            address,
+            name,
+            from,
+            addresses,
+        } => {
+            let primary = address
+                .parse::<cog_core::TopicAddress>()
+                .map_err(|error| anyhow::anyhow!("invalid Topic Address: {error}"))?;
+            let mut bindings = vec![primary.clone()];
+            for address in addresses {
+                bindings.push(
+                    address
+                        .parse::<cog_core::TopicAddress>()
+                        .map_err(|error| anyhow::anyhow!("invalid Topic Address: {error}"))?,
+                );
+            }
+            post(
+                "/v1/chat/create",
+                json!({
+                    "name":name.as_deref().unwrap_or_else(|| primary.leaf_key()),
+                    "from":from,
+                    "addresses":bindings,
+                }),
+            )
+        }
+        ChatCmd::Join { chat, address } => {
+            post("/v1/chat/join", json!({"chat":chat,"address":address}))
+        }
+        ChatCmd::Leave { chat, address } => {
+            post("/v1/chat/leave", json!({"chat":chat,"address":address}))
+        }
+        ChatCmd::Members { chat } => get(format!("/v1/chat/{}/members", encode_path_segment(chat))),
+        ChatCmd::Send {
+            chat,
+            from,
+            content,
+            references,
+        } => post(
+            "/v1/chat/send",
+            json!({"chat":chat,"from":from,
+                "content":resolve_json_input(content)?,
+                "references":parse_references(references)?}),
+        ),
+        ChatCmd::Get { chat } => get(format!("/v1/chat/{}", encode_path_segment(chat))),
+        ChatCmd::History { chat, since, limit } => get(format!(
+            "/v1/chat/{}/history{}",
+            encode_path_segment(chat),
+            feed_query(since, limit)
+        )),
+    })
+}
+
+fn build_object(cmd: &ObjectCmd) -> Request {
+    match cmd {
+        ObjectCmd::Get { kind, id } => get(format!(
+            "/v1/object/{}/{}",
+            encode_path_segment(kind),
+            encode_path_segment(id)
+        )),
+    }
+}
+
+fn parse_references(references: &[String]) -> Result<Vec<Value>> {
+    references
+        .iter()
+        .map(|reference| {
+            let (kind, id) = reference
+                .split_once(':')
+                .filter(|(kind, id)| !kind.is_empty() && !id.is_empty())
+                .with_context(|| {
+                    format!("invalid object reference {reference:?}; expected kind:id")
+                })?;
+            Ok(json!({"kind":kind,"id":id}))
+        })
+        .collect()
+}
+
+fn feed_query(since: &Option<i64>, limit: &Option<i64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(since) = since {
+        parts.push(format!("since={since}"));
+    }
+    if let Some(limit) = limit {
+        parts.push(format!("limit={limit}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
 /// Whether a command's successful response is printed raw (its `text` field)
 /// rather than as verbatim JSON. Only `graph render` is raw, so its diagram can
 /// be piped or pasted into a viewer.
@@ -606,14 +1325,21 @@ fn is_render(command: &Command) -> bool {
     )
 }
 
-/// Whether a command is `graph watch`, which streams Server-Sent Events instead
-/// of reading one response body.
-fn is_watch(command: &Command) -> bool {
+/// Whether a command streams Server-Sent Events instead of reading one response
+/// body: `graph watch`, or a `graph log`/`node log` with `--follow`.
+fn is_stream(command: &Command) -> bool {
     matches!(
         command,
-        Command::Graph {
-            cmd: GraphCmd::Watch { .. }
-        }
+        Command::Events { follow: true, .. }
+            | Command::Graph {
+                cmd: GraphCmd::Watch { .. }
+            }
+            | Command::Graph {
+                cmd: GraphCmd::Log { follow: true, .. }
+            }
+            | Command::Node {
+                cmd: NodeCmd::Log { follow: true, .. }
+            }
     )
 }
 
@@ -690,9 +1416,7 @@ fn extract_render_text(body: &str) -> Result<String> {
 /// the body is not an object or the key is absent.
 fn extract_field(body: &str, key: &str) -> Result<String> {
     let value: Value = serde_json::from_str(body).context("parsing response")?;
-    let object = value
-        .as_object()
-        .context("response is not a JSON object")?;
+    let object = value.as_object().context("response is not a JSON object")?;
     let field = object
         .get(key)
         .with_context(|| format!("response has no field {key}"))?;
@@ -723,6 +1447,15 @@ fn encode_query(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
+fn encode_path_segment(value: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b'/')
+        .add(b'?')
+        .add(b'#')
+        .add(b'%');
+    percent_encoding::utf8_percent_encode(value, SET).to_string()
+}
+
 fn get(path: String) -> Request {
     Request {
         method: Method::Get,
@@ -737,6 +1470,29 @@ fn post(path: &str, body: Value) -> Request {
         path: path.to_owned(),
         body: Some(body),
     }
+}
+
+/// A connection failure with its complete source chain. The chain matters for
+/// agent sandboxes: reqwest's top-level message often says only that sending the
+/// request failed, while the source distinguishes connection refusal, DNS, and
+/// a denied loopback/network permission.
+fn connection_failure_message(url: &str, error: &(dyn std::error::Error + 'static)) -> String {
+    let mut causes = Vec::new();
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        causes.push(cause.to_string());
+        current = cause.source();
+    }
+    format!(
+        "no cog server reachable at {url}: {}\n\
+         hint: verify cogd is running and the address is correct; sandboxed agents may need \
+         loopback/network permission",
+        causes.join(": ")
+    )
+}
+
+fn report_connection_failure(url: &str, error: &reqwest::Error) {
+    eprintln!("{}", connection_failure_message(url, error));
 }
 
 /// Parse arguments, resolve config, make one request, render the response.
@@ -760,7 +1516,7 @@ fn execute(cli: Cli) -> Result<i32> {
 
     let render = is_render(&cli.command);
     let claim_next = is_claim_next(&cli.command);
-    let watch = is_watch(&cli.command);
+    let stream = is_stream(&cli.command);
     let field = cli.field.clone();
     let req = build_request(&cli.command)?;
     let full = format!("{}{}", url.trim_end_matches('/'), req.path);
@@ -778,9 +1534,10 @@ fn execute(cli: Cli) -> Result<i32> {
         }
     };
 
-    // The watch stream is long-lived; it must never carry a read timeout.
-    if watch {
-        return stream_watch(builder, &url);
+    // An SSE stream (watch, or a --follow log) is long-lived; it must never
+    // carry a read timeout.
+    if stream {
+        return stream_sse(builder, &url);
     }
 
     // A `--wait` long-poll must not be cut off by the client's timeout before
@@ -791,8 +1548,8 @@ fn execute(cli: Cli) -> Result<i32> {
 
     let resp = match builder.send() {
         Ok(resp) => resp,
-        Err(_) => {
-            eprintln!("no cog server at {url}");
+        Err(error) => {
+            report_connection_failure(&url, &error);
             return Ok(1);
         }
     };
@@ -823,14 +1580,15 @@ fn execute(cli: Cli) -> Result<i32> {
     }
 }
 
-/// Connect a `graph watch` request and print each SSE `data:` payload to stdout
-/// as it arrives, one JSON object per line, until the connection closes or the
-/// process is interrupted. Comment (`:`) and blank lines are ignored.
-fn stream_watch(builder: reqwest::blocking::RequestBuilder, url: &str) -> Result<i32> {
+/// Connect an SSE request (`graph watch` or a `--follow` log) and print each
+/// `data:` payload to stdout as it arrives, one JSON object per line, until the
+/// connection closes or the process is interrupted. Comment (`:`) and blank
+/// lines are ignored.
+fn stream_sse(builder: reqwest::blocking::RequestBuilder, url: &str) -> Result<i32> {
     let resp = match builder.send() {
         Ok(resp) => resp,
-        Err(_) => {
-            eprintln!("no cog server at {url}");
+        Err(error) => {
+            report_connection_failure(url, &error);
             return Ok(1);
         }
     };
@@ -892,15 +1650,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_config_tolerates_server_note_topic_settings() {
+        assert_eq!(
+            parse_config(include_str!("../../../.cog.config")).unwrap(),
+            FileConfig::default()
+        );
+    }
+
+    #[test]
     fn url_precedence_flag_over_config() {
         let cfg = FileConfig {
             url: Some("http://config".into()),
             ..Default::default()
         };
-        assert_eq!(
-            resolve_url(Some("http://flag".into()), &cfg),
-            "http://flag"
-        );
+        assert_eq!(resolve_url(Some("http://flag".into()), &cfg), "http://flag");
     }
 
     #[test]
@@ -1015,7 +1778,14 @@ mod tests {
     #[test]
     fn maps_node_add() {
         let r = req_of(&[
-            "cog", "node", "add", "g1", "--name", "step one", "--content", "{\"x\":true}",
+            "cog",
+            "node",
+            "add",
+            "g1",
+            "--name",
+            "step one",
+            "--content",
+            "{\"x\":true}",
         ]);
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/node/add");
@@ -1073,6 +1843,359 @@ mod tests {
         assert_eq!(r.body.unwrap(), spec);
     }
 
+    #[test]
+    fn maps_agent_address_commands() {
+        let register = req_of(&[
+            "cog",
+            "address",
+            "register",
+            "--name",
+            "worker",
+            "--provider",
+            "codex",
+            "--session",
+            "thread-1",
+            "--cwd",
+            "/repo",
+        ]);
+        assert_eq!(register.path, "/v1/address/register");
+        assert_eq!(
+            register.body.unwrap(),
+            json!({"name":"worker","provider":"codex","session":"thread-1","cwd":"/repo"})
+        );
+        assert_eq!(req_of(&["cog", "address", "list"]).path, "/v1/addresses");
+        assert_eq!(
+            req_of(&["cog", "address", "get", "a1"]).path,
+            "/v1/address/a1"
+        );
+        assert_eq!(
+            req_of(&["cog", "address", "delivery-status", "a1"]).path,
+            "/v1/address/a1/delivery-status"
+        );
+        assert_eq!(
+            req_of(&["cog", "address", "skip-delivery", "a1", "9"])
+                .body
+                .unwrap(),
+            json!({"id":"a1","event_id":9})
+        );
+    }
+
+    #[test]
+    fn maps_mail_and_object_commands() {
+        let create = req_of(&[
+            "cog",
+            "mail",
+            "create",
+            "--name",
+            "coordination",
+            "--from",
+            "a1",
+            "--to",
+            "a2",
+            "--to",
+            "a3",
+            "--content",
+            "{\"body\":1}",
+            "--ref",
+            "graph:g1",
+            "--ref",
+            "mail:m0",
+        ]);
+        assert_eq!(create.path, "/v1/mail/create");
+        assert_eq!(
+            create.body.unwrap(),
+            json!({"name":"coordination","from":"a1","to":["a2","a3"],
+                "content":{"body":1},"references":[{"kind":"graph","id":"g1"},
+                {"kind":"mail","id":"m0"}]})
+        );
+        let add = req_of(&[
+            "cog",
+            "mail",
+            "add-entry",
+            "m1",
+            "--from",
+            "a2",
+            "--content",
+            "{}",
+        ]);
+        assert_eq!(add.path, "/v1/mail/add-entry");
+        assert_eq!(
+            add.body.unwrap(),
+            json!({"mail":"m1","from":"a2","content":{},"references":[]})
+        );
+        assert_eq!(req_of(&["cog", "mail", "list"]).path, "/v1/mails");
+        assert_eq!(req_of(&["cog", "mail", "get", "m1"]).path, "/v1/mail/m1");
+        assert_eq!(
+            req_of(&["cog", "mail", "inbox", "a1", "--since", "4", "--limit", "5"]).path,
+            "/v1/mail/inbox/a1?since=4&limit=5"
+        );
+        assert_eq!(
+            req_of(&["cog", "mail", "bulletins", "--limit", "2"]).path,
+            "/v1/mail/bulletins?limit=2"
+        );
+        assert_eq!(
+            req_of(&["cog", "object", "get", "mail_entry", "e1"]).path,
+            "/v1/object/mail_entry/e1"
+        );
+    }
+
+    #[test]
+    fn maps_topic_and_chat_commands_with_encoded_locators() {
+        let graph = req_of(&[
+            "cog",
+            "graph",
+            "create",
+            "plan",
+            "--topic",
+            "project23/migrations::plan",
+            "--topic",
+            "all-migrations::plan",
+        ]);
+        assert_eq!(
+            graph.body.unwrap()["topics"],
+            json!(["project23/migrations::plan", "all-migrations::plan"])
+        );
+        assert_eq!(
+            req_of(&["cog", "graph", "get", "project23/migrations::plan"]).path,
+            "/v1/graph/project23%2Fmigrations::plan"
+        );
+        assert_eq!(
+            req_of(&["cog", "graph", "get", "%project23/migrations::plan"]).path,
+            "/v1/graph/%25project23%2Fmigrations::plan"
+        );
+
+        let bind = req_of(&["cog", "topic", "bind", "project23::plan", "--graph", "g1"]);
+        assert_eq!(bind.path, "/v1/topic/bind");
+        assert_eq!(
+            bind.body.unwrap(),
+            json!({"address":"project23::plan","kind":"graph","object":"g1"})
+        );
+        assert_eq!(
+            req_of(&[
+                "cog",
+                "topic",
+                "list",
+                "project23/migrations",
+                "--kind",
+                "chat",
+                "--limit",
+                "5"
+            ])
+            .path,
+            "/v1/topics?prefix=project23%2Fmigrations&kind=chat&limit=5"
+        );
+        assert_eq!(
+            req_of(&["cog", "topic", "list", "", "--limit", "5"]).path,
+            "/v1/topics?prefix=&limit=5"
+        );
+        assert_eq!(
+            req_of(&["cog", "topic", "list", "%project23/migrations"]).path,
+            "/v1/topics?prefix=%25project23%2Fmigrations"
+        );
+
+        let create = req_of(&[
+            "cog",
+            "chat",
+            "create",
+            "project23::team",
+            "--name",
+            "team",
+            "--from",
+            "a1",
+            "--address",
+            "all-teams::project23",
+        ]);
+        assert_eq!(create.path, "/v1/chat/create");
+        assert_eq!(
+            create.body.unwrap(),
+            json!({"name":"team","from":"a1","addresses":[
+                "project23::team", "all-teams::project23"
+            ]})
+        );
+        let default_name = req_of(&[
+            "cog",
+            "chat",
+            "create",
+            "project23/migrations::handoff",
+            "--from",
+            "a1",
+        ]);
+        assert_eq!(default_name.body.unwrap()["name"], "handoff");
+        let marked = req_of(&[
+            "cog",
+            "chat",
+            "create",
+            "%project23::marked-chat",
+            "--from",
+            "a1",
+        ]);
+        assert_eq!(
+            marked.body.unwrap()["addresses"],
+            json!(["project23::marked-chat"])
+        );
+        let send = req_of(&[
+            "cog",
+            "chat",
+            "send",
+            "project23::team",
+            "--from",
+            "a1",
+            "--content",
+            "{}",
+            "--ref",
+            "graph:project23/migrations::plan",
+        ]);
+        assert_eq!(send.path, "/v1/chat/send");
+        assert_eq!(
+            send.body.unwrap()["references"][0],
+            json!({"kind":"graph","id":"project23/migrations::plan"})
+        );
+        assert_eq!(
+            req_of(&[
+                "cog",
+                "chat",
+                "history",
+                "project23/migrations::team",
+                "--since",
+                "7"
+            ])
+            .path,
+            "/v1/chat/project23%2Fmigrations::team/history?since=7"
+        );
+        assert_eq!(
+            req_of(&["cog", "chat", "members", "project23::team"]).path,
+            "/v1/chat/project23::team/members"
+        );
+    }
+
+    #[test]
+    fn maps_bulletin_convenience_commands() {
+        let create = req_of(&[
+            "cog",
+            "bulletin",
+            "create",
+            "project23/migrations::codex-handoff-17",
+            "--from",
+            "a1",
+            "--content",
+            "{\"body\":\"ready\"}",
+            "--ref",
+            "graph:project23/migrations::plan",
+        ]);
+        assert_eq!(create.path, "/v1/mail/create");
+        assert_eq!(
+            create.body.unwrap(),
+            json!({
+                "name":"codex-handoff-17",
+                "from":"a1",
+                "to":[],
+                "content":{"body":"ready"},
+                "references":[{"kind":"graph","id":"project23/migrations::plan"}],
+                "topics":["project23/migrations::codex-handoff-17"]
+            })
+        );
+
+        let named = req_of(&[
+            "cog",
+            "bulletin",
+            "create",
+            "project23::status",
+            "--name",
+            "Deployment status",
+            "--from",
+            "a1",
+            "--content",
+            "{}",
+        ]);
+        assert_eq!(named.body.unwrap()["name"], "Deployment status");
+        assert_eq!(
+            req_of(&[
+                "cog",
+                "bulletin",
+                "get",
+                "project23/migrations::codex-handoff-17"
+            ])
+            .path,
+            "/v1/mail/project23%2Fmigrations::codex-handoff-17"
+        );
+        assert_eq!(
+            req_of(&[
+                "cog",
+                "bulletin",
+                "add-entry",
+                "project23::status",
+                "--from",
+                "a1",
+                "--content",
+                "{\"state\":\"done\"}"
+            ])
+            .body
+            .unwrap(),
+            json!({"mail":"project23::status","from":"a1",
+                "content":{"state":"done"},"references":[]})
+        );
+    }
+
+    #[test]
+    fn bulletin_create_rejects_an_invalid_topic_address() {
+        let cli = Cli::try_parse_from([
+            "cog",
+            "bulletin",
+            "create",
+            "Not/A/Topic",
+            "--from",
+            "a1",
+            "--content",
+            "{}",
+        ])
+        .unwrap();
+        assert!(build_request(&cli.command).is_err());
+    }
+
+    #[test]
+    fn chat_create_rejects_an_invalid_topic_address() {
+        let cli =
+            Cli::try_parse_from(["cog", "chat", "create", "Not/A/Topic", "--from", "a1"]).unwrap();
+        assert!(build_request(&cli.command).is_err());
+    }
+
+    #[test]
+    fn topic_bind_requires_exactly_one_target() {
+        let missing = Cli::try_parse_from(["cog", "topic", "bind", "project23::plan"]).unwrap();
+        assert!(build_request(&missing.command).is_err());
+        let multiple = Cli::try_parse_from([
+            "cog",
+            "topic",
+            "bind",
+            "project23::plan",
+            "--graph",
+            "g1",
+            "--bulletin",
+            "m1",
+        ])
+        .unwrap();
+        assert!(build_request(&multiple.command).is_err());
+    }
+
+    #[test]
+    fn malformed_object_reference_is_rejected_client_side() {
+        let cli = Cli::try_parse_from([
+            "cog",
+            "mail",
+            "create",
+            "--name",
+            "m",
+            "--from",
+            "a",
+            "--content",
+            "{}",
+            "--ref",
+            "missing-colon",
+        ])
+        .unwrap();
+        assert!(build_request(&cli.command).is_err());
+    }
+
     // ---- claim-next exit-code decision ----
 
     #[test]
@@ -1128,13 +2251,23 @@ mod tests {
     fn maps_node_close() {
         let r = req_of(&["cog", "node", "close", "n1", "--resolution", "done"]);
         assert_eq!(r.path, "/v1/node/close");
-        assert_eq!(r.body.unwrap(), json!({ "node": "n1", "resolution": "done" }));
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "node": "n1", "resolution": "done" })
+        );
     }
 
     #[test]
     fn maps_node_close_with_output() {
         let r = req_of(&[
-            "cog", "node", "close", "n1", "--resolution", "done", "--output", "{\"y\":2}",
+            "cog",
+            "node",
+            "close",
+            "n1",
+            "--resolution",
+            "done",
+            "--output",
+            "{\"y\":2}",
         ]);
         assert_eq!(r.path, "/v1/node/close");
         assert_eq!(
@@ -1146,7 +2279,10 @@ mod tests {
     #[test]
     fn maps_node_reads() {
         assert_eq!(req_of(&["cog", "node", "get", "n1"]).path, "/v1/node/n1");
-        assert_eq!(req_of(&["cog", "node", "log", "n1"]).path, "/v1/node/n1/log");
+        assert_eq!(
+            req_of(&["cog", "node", "log", "n1"]).path,
+            "/v1/node/n1/log"
+        );
     }
 
     #[test]
@@ -1165,7 +2301,13 @@ mod tests {
         assert_eq!(r.body.unwrap(), json!({ "graph": "g1" }));
 
         let both = req_of(&[
-            "cog", "node", "claim-next", "g1", "--wait", "30", "--with-inputs",
+            "cog",
+            "node",
+            "claim-next",
+            "g1",
+            "--wait",
+            "30",
+            "--with-inputs",
         ]);
         assert_eq!(both.path, "/v1/node/claim-next?wait=30&with_inputs=true");
         assert_eq!(both.body.unwrap(), json!({ "graph": "g1" }));
@@ -1174,7 +2316,14 @@ mod tests {
     #[test]
     fn maps_node_add_note() {
         let r = req_of(&[
-            "cog", "node", "add-note", "n1", "--topic", "deviation", "--data", "{\"why\":\"x\"}",
+            "cog",
+            "node",
+            "add-note",
+            "n1",
+            "--topic",
+            "deviation",
+            "--data",
+            "{\"why\":\"x\"}",
         ]);
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/node/add-note");
@@ -1211,7 +2360,14 @@ mod tests {
     #[test]
     fn maps_graph_read_notes() {
         let add = req_of(&[
-            "cog", "graph", "add-note", "g1", "--topic", "decision", "--data", "{\"why\":\"x\"}",
+            "cog",
+            "graph",
+            "add-note",
+            "g1",
+            "--topic",
+            "decision",
+            "--data",
+            "{\"why\":\"x\"}",
         ]);
         assert_eq!(add.method, Method::Post);
         assert_eq!(add.path, "/v1/graph/add-note");
@@ -1230,9 +2386,7 @@ mod tests {
         assert_eq!(without.path, "/v1/graph/g1/notes");
         assert_eq!(without.body, None);
 
-        let grouped = req_of(&[
-            "cog", "graph", "read-node-notes", "g1", "--topic", "a&b",
-        ]);
+        let grouped = req_of(&["cog", "graph", "read-node-notes", "g1", "--topic", "a&b"]);
         assert_eq!(grouped.method, Method::Get);
         assert_eq!(grouped.path, "/v1/graph/g1/node-notes?topic=a%26b");
     }
@@ -1242,7 +2396,10 @@ mod tests {
         let r = req_of(&["cog", "edge", "add", "g1", "a", "b"]);
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.path, "/v1/edge/add");
-        assert_eq!(r.body.unwrap(), json!({ "graph": "g1", "from": "a", "to": "b" }));
+        assert_eq!(
+            r.body.unwrap(),
+            json!({ "graph": "g1", "from": "a", "to": "b" })
+        );
     }
 
     #[test]
@@ -1305,6 +2462,14 @@ mod tests {
     }
 
     #[test]
+    fn maps_config_valid_topics() {
+        let r = req_of(&["cog", "config", "valid-topics"]);
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.path, "/v1/config/valid-topics");
+        assert_eq!(r.body, None);
+    }
+
+    #[test]
     fn maps_graph_watch() {
         let r = req_of(&["cog", "graph", "watch", "g1"]);
         assert_eq!(r.method, Method::Get);
@@ -1313,11 +2478,82 @@ mod tests {
     }
 
     #[test]
-    fn watch_command_is_detected() {
+    fn installation_event_flags_map_to_query_params() {
+        let request = req_of(&[
+            "cog",
+            "events",
+            "--since",
+            "32",
+            "--limit",
+            "10",
+            "--kind",
+            "chat_entry_sent",
+            "--entity-kind",
+            "chat",
+            "--topic",
+            "%projects/cog",
+            "--address",
+            "1et",
+            "--follow",
+        ]);
+        assert_eq!(request.method, Method::Get);
+        assert_eq!(
+            request.path,
+            "/v1/events?since=32&limit=10&kind=chat%5Fentry%5Fsent&entity_kind=chat&topic=%25projects%2Fcog&address=1et&follow=true"
+        );
+        assert_eq!(request.body, None);
+    }
+
+    #[test]
+    fn stream_commands_are_detected() {
         let watch = Cli::try_parse_from(["cog", "graph", "watch", "g1"]).unwrap();
-        assert!(is_watch(&watch.command));
+        assert!(is_stream(&watch.command));
+        // A --follow log streams; a plain log does not.
+        let follow = Cli::try_parse_from(["cog", "graph", "log", "g1", "--follow"]).unwrap();
+        assert!(is_stream(&follow.command));
+        let nfollow = Cli::try_parse_from(["cog", "node", "log", "n1", "--follow"]).unwrap();
+        assert!(is_stream(&nfollow.command));
+        let events = Cli::try_parse_from(["cog", "events", "--follow"]).unwrap();
+        assert!(is_stream(&events.command));
+        let events_plain = Cli::try_parse_from(["cog", "events"]).unwrap();
+        assert!(!is_stream(&events_plain.command));
+        let plain = Cli::try_parse_from(["cog", "graph", "log", "g1"]).unwrap();
+        assert!(!is_stream(&plain.command));
         let get = Cli::try_parse_from(["cog", "graph", "get", "g1"]).unwrap();
-        assert!(!is_watch(&get.command));
+        assert!(!is_stream(&get.command));
+    }
+
+    #[test]
+    fn log_flags_map_to_query_params() {
+        // Plain log: no query string.
+        assert_eq!(
+            req_of(&["cog", "graph", "log", "g1"]).path,
+            "/v1/graph/g1/log"
+        );
+        // Filters compose; kind repeats; follow is included.
+        assert_eq!(
+            req_of(&[
+                "cog",
+                "graph",
+                "log",
+                "g1",
+                "--since",
+                "3",
+                "--limit",
+                "5",
+                "--kind",
+                "note",
+                "--kind",
+                "heartbeat",
+                "--follow"
+            ])
+            .path,
+            "/v1/graph/g1/log?since=3&limit=5&kind=note&kind=heartbeat&follow=true"
+        );
+        assert_eq!(
+            req_of(&["cog", "node", "log", "n1", "--since", "1"]).path,
+            "/v1/node/n1/log?since=1"
+        );
     }
 
     #[test]
@@ -1335,8 +2571,25 @@ mod tests {
     }
 
     #[test]
+    fn connection_failure_includes_cause_and_permission_hint() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "loopback access denied by sandbox",
+        );
+        let message = connection_failure_message("http://127.0.0.1:7666", &error);
+
+        assert!(message.contains("no cog server reachable at http://127.0.0.1:7666"));
+        assert!(message.contains("loopback access denied by sandbox"));
+        assert!(message.contains("sandboxed agents may need loopback/network permission"));
+    }
+
+    #[test]
     fn mutations_carry_actor_reads_do_not() {
-        assert!(req_of(&["cog", "node", "remove", "n1"]).method.is_mutation());
+        assert!(
+            req_of(&["cog", "node", "remove", "n1"])
+                .method
+                .is_mutation()
+        );
         assert!(!req_of(&["cog", "graph", "list"]).method.is_mutation());
     }
 }

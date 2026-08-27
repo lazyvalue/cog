@@ -1,7 +1,7 @@
 # spec-storage — SQLite persistence
 
 **Status:** ACTIVE
-**Last updated:** 2026-08-06
+**Last updated:** 2026-08-25
 
 The durable owner of the graph substrate: the SQLite schema that persists base
 facts, the transactional mutations that change them, and the SQL views that derive
@@ -67,6 +67,11 @@ is out of scope.
 **Migrations.** The schema is versioned by `PRAGMA user_version` and migrated
 forward, in a transaction, when the store opens. Forward-only; no down-migrations.
 
+**Installation journal.** Migration 0010 adds `installation_events`. Every
+logged mutation, Mail Entry, and Topic Binding change appends immutable global
+invalidation metadata in the same transaction. Its autoincrement `event_id` is
+independent of owner-local log `seq` and communication delivery cursors.
+
 ## Data Model
 
 SQLite is the durable owner. The server owns the clock and each log's `seq`.
@@ -91,6 +96,9 @@ Encodings: JSON → `TEXT`; timestamps → `INTEGER` unix nanoseconds; booleans 
   {'node','graph'}`, `owner_id` the entity id, `data` opaque JSON `TEXT`.
   Append-only. Integrity of the polymorphic owner is enforced in the store, not by
   a foreign key.
+- `installation_events(event_id PK, at, actor, kind, entity_kind, entity_id,
+  graph_id?, address_id?, topic_addresses, data)` — append-only global mutation
+  journal; JSON Topic Address arrays and data are checked with `json_valid`.
 
 **Derivation views** (recursive CTEs over the base tables, tombstoned rows
 excluded; each is global and filtered by `graph_id` by the caller):
@@ -117,7 +125,10 @@ bind to it later.
   release, close (with a `closed` inhabitant), reopen.
 - **Base reads**: get graph, get node, list edges, read a node or graph log,
   `list_graphs` (all graphs), and `list_nodes` (a graph's nodes, tombstoned
-  excluded by default) — the discovery reads so ids are not lost.
+  excluded by default) — the discovery reads so ids are not lost. A log read takes
+  optional filters — `since` (return `seq > since`, forward-only), `limit` (at most
+  N, oldest first), and a `kind` set (include only these kinds; empty = all) —
+  used by the spec-ops event feed for recall and replay.
 - **Derived reads** (from the views): node readiness, the ready set, graph status
   and islands indicator, the island set.
 
@@ -157,3 +168,8 @@ it. Graph status is a view, not stored state.
   the status→type map.
 - 2026-08-06 — revision — add two discovery reads (`list_graphs`, `list_nodes`)
   to the interface, `DRAFT` pending implementation, needed by `spec-server`.
+- 2026-08-18 — revision — log reads gain optional `since`/`limit`/`kind` filters
+  (forward-only, oldest-first) over the existing `log_entries` table, backing the
+  spec-ops event feed. No schema change.
+- 2026-08-25 — ACTIVE — migration 0010 and filtered installation event page read
+  implement the durable cursor specified by spec-events.

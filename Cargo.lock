@@ -308,6 +308,7 @@ dependencies = [
  "clap",
  "cog-core",
  "cog-store",
+ "kdl",
  "reqwest",
  "serde",
  "serde_json",

@@ -17,8 +17,12 @@ closing its nodes.
 
 - Read the canonical mandatory workflow in root `CLAUDE.md`. A host todo list is
   not the plan of record.
-- A running `cogd` — the `cog` client talks to it. If `cog graph list` fails with
-  "no cog server", start one (`cogd --db <path> &`) or ask the user to.
+- The existing operator-owned `cogd` at `http://127.0.0.1:7666` — the `cog`
+  client talks to it. If `cog graph list` initially fails, presume sandbox or
+  loopback-permission denial, request narrowly scoped authorization, and retry.
+  Never start, stop, restart, signal, or otherwise manage `cogd`. If the
+  authorized retry still fails, stop before tracked-file edits and surface the
+  prerequisite.
 - Read the spec (its `Builds On`, `DOMAIN.md` terms, cited ADRs) so the tasks match
   the design.
 
